@@ -21,6 +21,7 @@ import (
 // by a human — not hard-blocked.
 var allowedTools = strings.Join([]string{
 	"mcp__ex__post_message",
+	"mcp__ex__update_message",
 	"mcp__ex__get_thread",
 	"mcp__ex__get_context",
 	"mcp__ex__write_shared_context",
