@@ -156,4 +156,5 @@ var taskOnly = map[string]bool{"publish_test_plan": true, "request_mr": true, "t
 var gatedHidden = map[string]bool{
 	"post_message": true, "post_to_channel": true, "send_dm": true,
 	"add_reaction": true, "notify_owner": true, "propose_reply": true,
+	"update_message": true,
 }
