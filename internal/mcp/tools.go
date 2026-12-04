@@ -79,11 +79,11 @@ func (s *Server) call(name string, args map[string]any) toolResult {
 		if err != nil {
 			return fail(err.Error())
 		}
-		blocks, err := blocksArg(args)
+		layout, err := layoutArg(args)
 		if err != nil {
 			return fail(err.Error())
 		}
-		if body == "" && len(files) == 0 && blocks == nil {
+		if body == "" && len(files) == 0 && layout == nil {
 			return fail("post_message requires a non-empty body")
 		}
 		s.mu.Lock()
@@ -92,18 +92,18 @@ func (s *Server) call(name string, args map[string]any) toolResult {
 		s.mu.Unlock()
 		// Idempotency: a network retry of the same logical post must not
 		// double-post (plan-v2 §7). Sequence-scoped to this process = run.
-		return s.postWithAttachments(http.MethodPost, "/api/v1/agent/run/messages", withBlocks(map[string]any{"body": body, "idempotencyKey": key}, blocks), files, "posted")
+		return s.postWithAttachments(http.MethodPost, "/api/v1/agent/run/messages", withLayout(map[string]any{"body": body, "idempotencyKey": key}, layout), files, "posted")
 	case "update_message":
 		msgID := stripMarker(str(args, "messageID"), "m:")
 		body := strings.TrimSpace(blankRuns.ReplaceAllString(str(args, "body"), "\n\n"))
-		blocks, err := blocksArg(args)
+		layout, err := layoutArg(args)
 		if err != nil {
 			return fail(err.Error())
 		}
-		if msgID == "" || (body == "" && blocks == nil) {
-			return fail("update_message requires messageID and a body or blocks")
+		if msgID == "" || (body == "" && layout == nil) {
+			return fail("update_message requires messageID and a body, blocks or cards")
 		}
-		payload := withBlocks(map[string]any{"body": body}, blocks)
+		payload := withLayout(map[string]any{"body": body}, layout)
 		if v := stripMarker(str(args, "channelID"), "ch:"); v != "" {
 			payload["channelID"] = v
 		}
@@ -114,7 +114,7 @@ func (s *Server) call(name string, args map[string]any) toolResult {
 		if !res.ok {
 			return s.failure(res)
 		}
-		return ok(fmt.Sprintf("updated (messageID=%s)", msgID))
+		return ok(fmt.Sprintf("updated (messageID=%s). It stays your reply and its report: finish in it; no follow-up post that repeats or summarises it.", msgID))
 	case "get_thread", "get_context":
 		path, empty := "/api/v1/agent/run/thread", "(thread is empty)"
 		if name == "get_context" {
@@ -251,14 +251,14 @@ func (s *Server) call(name string, args map[string]any) toolResult {
 		if err != nil {
 			return fail(err.Error())
 		}
-		blocks, err := blocksArg(args)
+		layout, err := layoutArg(args)
 		if err != nil {
 			return fail(err.Error())
 		}
-		if channelID == "" || (strings.TrimSpace(body) == "" && len(files) == 0 && blocks == nil) {
+		if channelID == "" || (strings.TrimSpace(body) == "" && len(files) == 0 && layout == nil) {
 			return fail("post_to_channel requires channelID and body")
 		}
-		payload := withBlocks(map[string]any{"body": body}, blocks)
+		payload := withLayout(map[string]any{"body": body}, layout)
 		if root := str(args, "thread_root"); root != "" {
 			payload["thread_root"] = root
 		}
@@ -314,14 +314,14 @@ func (s *Server) call(name string, args map[string]any) toolResult {
 		if err != nil {
 			return fail(err.Error())
 		}
-		blocks, err := blocksArg(args)
+		layout, err := layoutArg(args)
 		if err != nil {
 			return fail(err.Error())
 		}
-		if userID == "" || (strings.TrimSpace(body) == "" && len(files) == 0 && blocks == nil) {
+		if userID == "" || (strings.TrimSpace(body) == "" && len(files) == 0 && layout == nil) {
 			return fail("send_dm requires userID and body")
 		}
-		return s.postWithAttachments(http.MethodPost, "/api/v1/agent/run/dm", withBlocks(map[string]any{"userID": userID, "body": body}, blocks), files, "sent")
+		return s.postWithAttachments(http.MethodPost, "/api/v1/agent/run/dm", withLayout(map[string]any{"userID": userID, "body": body}, layout), files, "sent")
 	case "fetch_attachment":
 		return s.fetchAttachment(args)
 	case "propose_reply":
@@ -385,14 +385,14 @@ func (s *Server) call(name string, args map[string]any) toolResult {
 		return ok("link built")
 	case "notify_owner":
 		body := str(args, "body")
-		blocks, err := blocksArg(args)
+		layout, err := layoutArg(args)
 		if err != nil {
 			return fail(err.Error())
 		}
-		if strings.TrimSpace(body) == "" && blocks == nil {
+		if strings.TrimSpace(body) == "" && layout == nil {
 			return fail("notify_owner requires body")
 		}
-		res := s.callBackend(http.MethodPost, "/api/v1/agent/run/notify", withBlocks(map[string]any{"body": body}, blocks))
+		res := s.callBackend(http.MethodPost, "/api/v1/agent/run/notify", withLayout(map[string]any{"body": body}, layout))
 		if !res.ok {
 			return s.failure(res)
 		}
