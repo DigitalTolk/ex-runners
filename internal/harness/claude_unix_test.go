@@ -14,7 +14,7 @@ import (
 )
 
 // The TS ALLOWED_TOOLS list, spelled out independently of claude.go.
-const wantAllowedTools = "mcp__ex__post_message,mcp__ex__get_thread,mcp__ex__get_context,mcp__ex__write_shared_context," +
+const wantAllowedTools = "mcp__ex__post_message,mcp__ex__update_message,mcp__ex__get_thread,mcp__ex__get_context,mcp__ex__write_shared_context," +
 	"mcp__ex__request_approval,mcp__ex__publish_artifact,mcp__ex__list_skills,mcp__ex__invoke_skill," +
 	"mcp__ex__list_channels,mcp__ex__create_channel,mcp__ex__join_channel,mcp__ex__read_channel," +
 	"mcp__ex__post_to_channel,mcp__ex__search_messages,mcp__ex__add_reaction,mcp__ex__list_users," +
