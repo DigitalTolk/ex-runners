@@ -36,11 +36,6 @@ func killGroup(pid int) error {
 	return exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
 }
 
-// terminate stops a timed-out git (Windows has no SIGTERM).
-func terminate(p *os.Process) error {
-	return p.Kill()
-}
-
 // envKeyEqual compares environment keys; Windows treats them
 // case-insensitively.
 func envKeyEqual(a, b string) bool { return strings.EqualFold(a, b) }

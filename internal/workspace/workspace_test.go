@@ -240,19 +240,11 @@ func TestLaysReposOutPerProductAndNeverEscapesTheRoot(t *testing.T) {
 	}
 }
 
-// --- git plumbing (TS: describe('git plumbing')) ---
-
-func TestDerivesTheGitOriginFromAConnectorBaseURL(t *testing.T) {
-	if got := GitHostFromBaseURL("https://gitlab.example.com/api/v4"); got != "https://gitlab.example.com" {
-		t.Fatalf("got %q", got)
-	}
-	if got := GitHostFromBaseURL("not a url"); got != "" {
-		t.Fatalf("got %q", got)
-	}
-}
+// --- URL parsing ---
 
 // webURLCases were recorded from Node's new URL() (see the TS gitHostFromBaseURL
-// and portOf): input → origin, port.
+// and portOf): input → origin (protocol + "//" + host, "" when it does not
+// parse), port.
 var webURLCases = []struct {
 	in, host string
 	port     int
@@ -298,83 +290,16 @@ var webURLCases = []struct {
 
 func TestWebURLMatchesNode(t *testing.T) {
 	for _, c := range webURLCases {
-		if got := GitHostFromBaseURL(c.in); got != c.host {
-			t.Errorf("GitHostFromBaseURL(%q) = %q, want %q", c.in, got, c.host)
+		got := ""
+		if u, ok := parseWebURL(c.in); ok {
+			got = u.protocol + "//" + u.host
+		}
+		if got != c.host {
+			t.Errorf("origin of %q = %q, want %q", c.in, got, c.host)
 		}
 		if got := PortOf(c.in); got != c.port {
 			t.Errorf("PortOf(%q) = %d, want %d", c.in, got, c.port)
 		}
-	}
-}
-
-func TestInjectsAnInlineCredentialHelperViaEnvOnlyWhenATokenExists(t *testing.T) {
-	for _, k := range []string{"GIT_CONFIG_COUNT", "EX_GIT_TOKEN", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"} {
-		unsetenv(t, k)
-	}
-	t.Setenv("GIT_CONFIG_PARAMETERS", "'credential.helper'='store'")
-	withTok := envMap(GitEnv(&GitCred{Host: "https://GitLab.example.com:8443/", Token: "glpat-x"}, nil))
-	want := map[string]string{
-		"GIT_TERMINAL_PROMPT": "0", "EX_GIT_TOKEN": "glpat-x", "EX_GIT_PROTOCOL": "https", "EX_GIT_HOST": "gitlab.example.com:8443",
-		"GIT_CONFIG_COUNT": "4",
-		// Hooks and fsmonitor off, then the empty helper resets the user's
-		// helpers before ours is added.
-		"GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": os.DevNull,
-		"GIT_CONFIG_KEY_1": "core.fsmonitor", "GIT_CONFIG_VALUE_1": "false",
-		"GIT_CONFIG_KEY_2": "credential.helper", "GIT_CONFIG_VALUE_2": "",
-		"GIT_CONFIG_KEY_3": "credential.helper",
-	}
-	for k, v := range want {
-		if withTok[k] != v {
-			t.Errorf("%s = %q, want %q", k, withTok[k], v)
-		}
-	}
-	if _, inherited := withTok["GIT_CONFIG_PARAMETERS"]; inherited {
-		t.Error("an inherited GIT_CONFIG_PARAMETERS survived")
-	}
-	if !strings.Contains(withTok["GIT_CONFIG_VALUE_3"], "username=oauth2") {
-		t.Fatalf("helper = %q", withTok["GIT_CONFIG_VALUE_3"])
-	}
-	// The token itself never appears in the helper text (it is read from env).
-	if strings.Contains(withTok["GIT_CONFIG_VALUE_3"], "glpat-x") {
-		t.Fatal("token leaked into the helper")
-	}
-	// Without a token git runs as it always did: no config of ours at all.
-	anon := envMap(GitEnv(nil, nil))
-	if anon["GIT_TERMINAL_PROMPT"] != "0" || anon["GIT_CONFIG_PARAMETERS"] != "'credential.helper'='store'" {
-		t.Errorf("anon = %v", anon)
-	}
-	for _, k := range []string{"GIT_CONFIG_COUNT", "EX_GIT_TOKEN", "GIT_CONFIG_KEY_0"} {
-		if _, ok := anon[k]; ok {
-			t.Errorf("anon has %s", k)
-		}
-	}
-	// An empty token is anonymous too.
-	if _, ok := envMap(GitEnv(&GitCred{Host: "https://h"}, nil))["EX_GIT_TOKEN"]; ok {
-		t.Error("empty token set EX_GIT_TOKEN")
-	}
-}
-
-func TestGitEnvLayering(t *testing.T) {
-	t.Setenv("EX_WS_INHERITED", "parent")
-	t.Setenv("GIT_ASKPASS", "/usr/bin/some-askpass")
-	t.Setenv("GIT_CONFIG_COUNT", "3")
-	env := GitEnv(&GitCred{Token: "tok"}, map[string]string{"EX_WS_INHERITED": "extra", "GIT_TERMINAL_PROMPT": "1", "EX_WS_NEW": "n"})
-	m := envMap(env)
-	if m["EX_WS_INHERITED"] != "extra" || m["EX_WS_NEW"] != "n" {
-		t.Fatalf("extra did not override: %v", m)
-	}
-	// The fixed git settings beat both the parent env and extra.
-	if m["GIT_TERMINAL_PROMPT"] != "0" || m["GIT_ASKPASS"] != "" || m["SSH_ASKPASS"] != "" || m["GIT_CONFIG_COUNT"] != "4" {
-		t.Fatalf("fixed settings lost: %v", m)
-	}
-	// Every key appears once.
-	seen := map[string]bool{}
-	for _, kv := range env {
-		k, _, _ := strings.Cut(kv, "=")
-		if seen[k] {
-			t.Errorf("duplicate %s", k)
-		}
-		seen[k] = true
 	}
 }
 

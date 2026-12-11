@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 )
 
 func TestToolsJSONIsTheFullContract(t *testing.T) {
-	if len(allTools) != 46 {
+	if len(allTools) != 47 { // record_mrs joined the contract
 		t.Fatalf("tools = %d", len(allTools))
 	}
 	for _, tl := range allTools {
@@ -43,6 +44,7 @@ func TestLoadEnv(t *testing.T) {
 		"EX_TASK_REPOS":     `[{"path":"a/b","role":"frontend","dir":"/w/p/b","branch":"x","base":"main"},{"path":"","dir":"/x","branch":"y"}]`,
 		"EX_CONNECTORS":     `[{"slug":"hub","title":"Hub","baseURL":"https://hub","token":"t"},{"slug":"nobase","token":"t"}]`,
 		"EX_WORKSPACE_ROOT": "/w",
+		"EX_GIT_HOSTS":      " gitlab.sandbox.example, ,gitlab.example.com",
 	}
 	e := LoadEnv(func(k string) string { return vals[k] }, "/cwd")
 	if e.WorkDir != "/cwd" || !e.Gated || !e.ToolIndex || !e.AutoAllow["read"] || !e.AutoAllow["shell"] || len(e.AutoAllow) != 2 {
@@ -50,6 +52,12 @@ func TestLoadEnv(t *testing.T) {
 	}
 	if len(e.TaskRepos) != 1 || e.TaskRepos[0].Path != "a/b" || len(e.Connectors) != 1 || e.Connectors["hub"].Title != "Hub" {
 		t.Errorf("repos=%v conns=%v", e.TaskRepos, e.Connectors)
+	}
+	if !reflect.DeepEqual(e.GitHosts, []string{"gitlab.sandbox.example", "gitlab.example.com"}) {
+		t.Errorf("git hosts = %v", e.GitHosts)
+	}
+	if LoadEnv(func(string) string { return "" }, "/cwd").GitHosts != nil {
+		t.Error("git hosts without EX_GIT_HOSTS")
 	}
 	vals["EX_WORK_DIR"] = "/work"
 	vals["EX_ACTION_MODE"] = "autonomous"
@@ -76,11 +84,11 @@ func names(tools []toolindex.ToolDef) map[string]bool {
 func TestVisibleTools(t *testing.T) {
 	b := newBackend(t)
 	chat := names(testServer(t, b, nil).visibleTools())
-	if chat["request_mr"] || !chat["post_message"] || !chat["connector_call"] {
+	if chat["request_mr"] || chat["record_mrs"] || !chat["post_message"] || !chat["connector_call"] {
 		t.Errorf("chat run tools wrong")
 	}
 	task := names(testServer(t, b, func(e *Env) { e.TaskID = "t1" }).visibleTools())
-	if !task["request_mr"] || !task["publish_test_plan"] {
+	if !task["request_mr"] || !task["record_mrs"] || !task["publish_test_plan"] {
 		t.Error("task tools hidden on a task run")
 	}
 	gated := names(testServer(t, b, func(e *Env) { e.Gated = true }).visibleTools())

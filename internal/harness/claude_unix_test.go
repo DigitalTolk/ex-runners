@@ -152,6 +152,7 @@ func TestRunClaudeWarmTaskRunWithOverrides(t *testing.T) {
 		SearchPath:      searchPath,
 		WorkDir:         work,
 		Cwd:             repo,
+		Env:             []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=credential.https://gitlab.example.com.helper", "CI=false", "PATH=/elsewhere", "ENABLE_TOOL_SEARCH=false"},
 		MCPServer:       MCPServerCmd{Command: "node"},
 		ResumeSessionID: "sess-9",
 		PromptOverride:  override,
@@ -182,6 +183,12 @@ func TestRunClaudeWarmTaskRunWithOverrides(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(repo, "mcp.json")); err == nil {
 		t.Error("mcp.json leaked into the checkout")
+	}
+	// The run's extra env (a task's git sign-in) reaches the CLI and so
+	// every command it runs; the harness's own pairs, PATH included, win.
+	if env := f.env(); env["GIT_CONFIG_COUNT"] != "1" || env["GIT_CONFIG_KEY_0"] != "credential.https://gitlab.example.com.helper" ||
+		env["CI"] != "true" || env["ENABLE_TOOL_SEARCH"] != "true" || env["PATH"] != searchPath {
+		t.Errorf("env = %v", env)
 	}
 }
 

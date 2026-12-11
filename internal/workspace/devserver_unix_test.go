@@ -12,10 +12,46 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/DigitalTolk/ex-runners/internal/protocol"
 )
+
+type logLine struct {
+	msg   string
+	extra map[string]any
+}
+
+func captureLog() (protocol.Logger, func() []logLine) {
+	var mu sync.Mutex
+	var lines []logLine
+	return func(msg string, extra map[string]any) {
+			mu.Lock()
+			defer mu.Unlock()
+			lines = append(lines, logLine{msg, extra})
+		}, func() []logLine {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]logLine(nil), lines...)
+		}
+}
+
+func exists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func findLog(lines []logLine, msg string) (logLine, bool) {
+	for _, l := range lines {
+		if l.msg == msg {
+			return l, true
+		}
+	}
+	return logLine{}, false
+}
 
 // TestMain doubles as the helper processes the dev-server tests launch:
 // EX_WS_HELPER_LISTEN makes this binary a slow-booting dev server,

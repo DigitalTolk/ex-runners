@@ -77,6 +77,10 @@ type TaskSpec struct {
 	TestURL      string         `json:"testURL,omitempty"`
 	SignedOff    bool           `json:"signedOff,omitempty"`
 	RunnerID     string         `json:"runnerID,omitempty"`
+	// GitHost is the team's GitLab as ex knows it (e.g. gitlab.example.com;
+	// "" when none). Only a fallback: the runner's own GITLAB_HOST or glab
+	// config wins (workspace.GitLabHosts).
+	GitHost string `json:"gitHost,omitempty"`
 }
 
 // Attachment is one file on the invoking message, already authorised for

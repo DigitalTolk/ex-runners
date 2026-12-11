@@ -49,8 +49,12 @@ type Server struct {
 	// writes there); nil when the run has none.
 	attachments *attachments.Store
 
-	mu          sync.Mutex
-	described   map[string]bool // tools whose full contract this run has read (index mode)
+	mu        sync.Mutex
+	described map[string]bool // tools whose full contract this run has read (index mode)
+	// signedOff: the requester signed off this task (request_mr approved),
+	// so the task policy lets this run push its branches and open their
+	// merge requests with glab.
+	signedOff   bool
 	postSeq     int
 	responseSeq int
 

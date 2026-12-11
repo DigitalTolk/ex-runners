@@ -216,7 +216,7 @@ func RunClaude(a protocol.Assignment, opts RunOptions, sink EventSink) Running {
 	if prompt == "" {
 		prompt = a.Prompt + "\n\n" + a.ContextBundle
 	}
-	env := harnessEnv(opts.SearchPath,
+	env := runEnv(opts.SearchPath, opts.Env,
 		// Keep the harness out of interactive candy.
 		"CI=true",
 		// request_approval blocks while a human decides; the CLI's MCP tool

@@ -42,6 +42,7 @@ package taskpolicy
 
 import (
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -56,6 +57,13 @@ import (
 type Context struct {
 	TaskDir  string `json:"taskDir"`  // the project checkout the harness runs in
 	StateDir string `json:"stateDir"` // the runner's per-thread state dir (mcp.json, connectors docs)
+	// PushBranches are the task branches the requester signed off for
+	// pushing (empty: no sign-off yet). With them, `git push -u origin
+	// <branch>` and glab's merge request commands run without a card.
+	PushBranches []string `json:"pushBranches,omitempty"`
+	// GitHosts are the task's GitLab hosts (host or host:port). git clone
+	// runs without a card only from these.
+	GitHosts []string `json:"gitHosts,omitempty"`
 }
 
 // Decision is auto-approve (Allow) or ask, with the reason the approval card
@@ -100,12 +108,22 @@ type askRule struct {
 	why string
 }
 
+const (
+	pushWhy = "git push waits for the requester's sign-off (request_mr)"
+	glabWhy = "forge CLI (merge request commands run after the requester's sign-off)"
+)
+
+// afterSignOff are the rules the token-level pass takes over once the
+// requester signed off: it lets a plain push of a task branch and glab's
+// merge request commands through.
+var afterSignOff = map[string]bool{pushWhy: true, glabWhy: true}
+
 // Patterns that always ask, whatever else the command looks like. The
 // sources are the TS regexes verbatim; jsRegexp gives them JavaScript's \s.
 var alwaysAsk = []askRule{
 	{jsRegexp(`(^|[\s;&|])sudo(\s|$)`), "privilege escalation"},
 	{jsRegexp(`(^|[\s;&|])su(\s|$)`), "privilege escalation"},
-	{jsRegexp(`\bgit\s+push\b`), "git push is the MR step (request_mr)"},
+	{jsRegexp(`\bgit\s+push\b`), pushWhy},
 	{jsRegexp(`\bgit\s+remote\s+(add|set-url|remove|rm)\b`), "changing remotes"},
 	{jsRegexp(`\bgit\s+(reset\s+--hard|clean\s+-[a-zA-Z]*[fdx]|checkout\s+--\s+\.|restore\s+(--staged\s+)?\.|branch\s+-D|push\s+--force)`), "mass-discarding local work"},
 	{jsRegexp(`\brm\s+(-[a-zA-Z]*\s+)*(\/|~|\$HOME|\.\.)`), "rm outside the workspace"},
@@ -116,7 +134,8 @@ var alwaysAsk = []askRule{
 	// bare `docker run` can mount anything and still asks.
 	{jsRegexp(`(^|[\s;&|])docker\s+run(\s|$)`), "docker run can mount arbitrary paths"},
 	{jsRegexp(`(^|[\s;&|])(kubectl|helm|terraform|aws|gcloud|az|vercel|netlify|heroku|fly|flyctl)(\s|$)`), "infrastructure tooling"},
-	{jsRegexp(`(^|[\s;&|])(gh|glab)(\s|$)`), "forge CLI (use request_mr)"},
+	{jsRegexp(`(^|[\s;&|])gh(\s|$)`), "forge CLI"},
+	{jsRegexp(`(^|[\s;&|])glab(\s|$)`), glabWhy},
 	{jsRegexp(`\bnpm\s+publish\b|\byarn\s+publish\b|\bpnpm\s+publish\b|\btwine\b|\bcargo\s+publish\b|\bgem\s+push\b`), "publishing packages"},
 	{jsRegexp(`(^|[\s;&|])(shutdown|reboot|halt|mkfs|fdisk|diskutil|launchctl|systemctl|crontab|open|xdg-open|osascript)(\s|$)`), "system-level action"},
 	{jsRegexp(`\bkill\s+-9\s+-1\b|\bkillall\b|\bpkill\b`), "killing arbitrary processes"},
@@ -1151,6 +1170,8 @@ func splitTopLevel(s string) []string {
 
 type analyzer struct {
 	taskDir   string
+	push      []string // the task branches signed off for pushing
+	gitHosts  []string // the task's GitLab hosts, lower-cased, no scheme
 	cwds      []string // where the shell may be: a cd that can fail keeps the old dir
 	pending   []string // dirs left by "cd x &&": possible again once the && chain ends
 	groups    []snapshot
@@ -1172,6 +1193,8 @@ func newAnalyzer(ctx Context) *analyzer {
 	workspace := resolveAll([]string{ctx.TaskDir, ctx.StateDir})
 	return &analyzer{
 		taskDir:   workspace[0],
+		push:      ctx.PushBranches,
+		gitHosts:  gitHostList(ctx.GitHosts),
 		cwds:      []string{workspace[0]},
 		roots:     withReal(allowedRoots(ctx)),
 		workspace: withReal(workspace),
@@ -1675,6 +1698,9 @@ func (a *analyzer) run(args []word, redirs []redirect, sure bool) *Decision {
 	if allowedBins[base] || pythonName.MatchString(base) {
 		return nil
 	}
+	if base == "glab" { // deny let it through: a merge request command after sign-off
+		return nil
+	}
 	for _, p := range relativeScriptPrefixes {
 		if strings.HasPrefix(name, p) {
 			return nil
@@ -1737,7 +1763,9 @@ func (a *analyzer) envOverride(name, value string) *Decision {
 		}
 		return a.nested(cmds)
 	case configEnv[name], strings.HasPrefix(name, "LD_"), strings.HasPrefix(name, "DYLD_"),
-		strings.HasPrefix(name, "GIT_CONFIG"), name == "NODE_OPTIONS" && nodeOptionsLoad.MatchString(value):
+		strings.HasPrefix(name, "GIT_CONFIG"), name == "NODE_OPTIONS" && nodeOptionsLoad.MatchString(value),
+		// glab's host, token and config: could point a signed-off glab elsewhere.
+		strings.HasPrefix(name, "GITLAB_"), strings.HasPrefix(name, "GLAB_"), name == "GL_HOST":
 		return ask("environment override (" + name + ")")
 	}
 	return nil
@@ -1764,6 +1792,10 @@ func (a *analyzer) deny(name string, args []word, redirs []redirect) *Decision {
 		return a.shell(name, args, redirs)
 	case name == "git":
 		return a.git(args)
+	case name == "glab":
+		if !a.mergeRequestCommand(args) {
+			return ask("forge CLI (after the requester's sign-off, only glab mr create/view/list/update/note)")
+		}
 	case name == "docker" && dockerRun(operands(args)):
 		return ask("docker run can mount arbitrary paths")
 	case publishes(name, operands(args)):
@@ -1780,6 +1812,161 @@ func (a *analyzer) deny(name string, args []word, redirs []redirect) *Decision {
 		return a.findDelete(args)
 	}
 	return nil
+}
+
+// signedOffPush: after sign-off, a push may only send one task branch to
+// origin, with -u at most: no force, no other remote or refspec.
+func (a *analyzer) signedOffPush(rest []word) bool {
+	if len(a.push) == 0 {
+		return false
+	}
+	var ops []string
+	for _, w := range rest {
+		switch {
+		case w.val == "-u" || w.val == "--set-upstream":
+		case isOption(w.val):
+			return false
+		default:
+			ops = append(ops, w.val)
+		}
+	}
+	return len(ops) == 2 && ops[0] == "origin" && slices.Contains(a.push, ops[1])
+}
+
+// cloneValued are git clone's options that take the next word as a value.
+var cloneValued = setOf("--branch", "--origin", "--depth", "--reference", "--reference-if-able", "--separate-git-dir",
+	"--jobs", "--filter", "--shallow-since", "--shallow-exclude", "--server-option", "--bundle-uri", "--ref-format",
+	"--revision", "--template", "--config", "--upload-pack")
+
+// fetchValued are git fetch/pull/ls-remote options that take the next word
+// as a value.
+var fetchValued = setOf("--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--negotiation-tip", "--refmap",
+	"--server-option", "--jobs", "--upload-pack", "--recurse-submodules-default", "--filter", "--strategy",
+	"--strategy-option", "--sort", "--exec")
+
+// repoOperand is the first operand of a git subcommand's arguments: the
+// repository it reads (false when there is none).
+func repoOperand(rest []word, valued map[string]bool, shortValued string) (word, bool) {
+	for i := 0; i < len(rest); i++ {
+		v := rest[i].val
+		switch {
+		case v == "--":
+			if i+1 < len(rest) {
+				return rest[i+1], true
+			}
+			return word{}, false
+		case valued[v], shortCluster(v) && strings.ContainsAny(v[len(v)-1:], shortValued):
+			i++ // its value
+		case isOption(v):
+		default:
+			return rest[i], true
+		}
+	}
+	return word{}, false
+}
+
+// cloneFromTeamHost: the repository git clone reads is on one of the task's
+// GitLab hosts, so a checkout's origin can only be a team host.
+func (a *analyzer) cloneFromTeamHost(rest []word) bool {
+	repo, found := repoOperand(rest, cloneValued, "bojcu")
+	return found && a.teamGitURL(repo.val)
+}
+
+// fetchFromTeamHost: git fetch/pull/ls-remote with a named remote (or none)
+// reads the checkout's own remotes; an explicit URL must be a team host.
+// A repository from a variable or $(...) can't be judged, so it asks.
+func (a *analyzer) fetchFromTeamHost(rest []word) bool {
+	repo, found := repoOperand(rest, fetchValued, "ojsX")
+	switch {
+	case !found:
+		return true
+	case strings.Contains(repo.val, varMark) || len(repo.subs) > 0:
+		return false
+	case !strings.Contains(repo.val, "://") && !scpLike(repo.val):
+		return true
+	}
+	return a.teamGitURL(repo.val)
+}
+
+// scpLike is git's [user@]host:path form: a colon before any slash.
+func scpLike(raw string) bool {
+	hostPart, _, found := strings.Cut(raw, ":")
+	return found && !strings.Contains(hostPart, "/")
+}
+
+// teamGitURL: raw is https://host[:port]/path, ssh://[user@]host/path or
+// [user@]host:path with host one of the task's GitLab hosts. Local paths,
+// file:// and anything with a shell expansion are not.
+func (a *analyzer) teamGitURL(raw string) bool {
+	if strings.ContainsAny(raw, "$`\\ ") {
+		return false
+	}
+	if scheme, _, found := strings.Cut(raw, "://"); found {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" || strings.Trim(u.Path, "/") == "" {
+			return false
+		}
+		switch scheme = strings.ToLower(scheme); scheme {
+		case "https", "http":
+			host := strings.ToLower(u.Hostname())
+			if port := u.Port(); port != "" && port != map[string]string{"https": "443", "http": "80"}[scheme] {
+				host += ":" + port
+			}
+			return slices.Contains(a.gitHosts, host)
+		case "ssh":
+			return slices.ContainsFunc(a.gitHosts, func(h string) bool { return hostOnly(h) == strings.ToLower(u.Hostname()) })
+		}
+		return false
+	}
+	// scp-like: a colon before any slash.
+	hostPart, path, found := strings.Cut(raw, ":")
+	if !found || strings.Contains(hostPart, "/") || path == "" {
+		return false
+	}
+	if _, h, hasUser := strings.Cut(hostPart, "@"); hasUser {
+		hostPart = h
+	}
+	host := strings.ToLower(hostPart)
+	return host != "" && slices.ContainsFunc(a.gitHosts, func(h string) bool { return hostOnly(h) == host })
+}
+
+// hostOnly drops a ":port" from host.
+func hostOnly(host string) string {
+	if h, _, found := strings.Cut(host, ":"); found {
+		return h
+	}
+	return host
+}
+
+// gitHostList normalizes the task's GitLab hosts (scheme and trailing slash
+// dropped, lower case).
+func gitHostList(hosts []string) []string {
+	var out []string
+	for _, h := range hosts {
+		h = strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(h)), "https://"), "http://"), "/")
+		if h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// mergeRequestCommands are glab's merge request commands a signed-off task
+// may run in its checkouts (glab follows the checkout's remote).
+var mergeRequestCommands = map[string]bool{"create": true, "view": true, "list": true, "update": true, "note": true}
+
+// mergeRequestCommand: after sign-off, glab mr <command> on the checkout's
+// own repo (no -R/--repo pointing elsewhere).
+func (a *analyzer) mergeRequestCommand(args []word) bool {
+	if len(a.push) == 0 || len(args) < 3 || args[1].val != "mr" || !mergeRequestCommands[args[2].val] {
+		return false
+	}
+	for _, w := range args[3:] {
+		if w.val == "-R" || w.val == "--repo" || strings.HasPrefix(w.val, "--repo=") || strings.HasPrefix(w.val, "-R") && len(w.val) > 2 {
+			return false
+		}
+	}
+	return true
 }
 
 // findDelete: find -delete may only start inside the workspace or temp
@@ -1928,7 +2115,18 @@ func (a *analyzer) git(args []word) *Decision {
 	discard := ask("mass-discarding local work")
 	switch sub {
 	case "push":
-		return ask("git push is the MR step (request_mr)")
+		if a.signedOffPush(rest) {
+			return nil
+		}
+		return ask("git push waits for the requester's sign-off (request_mr); after it, only git push -u origin <task branch>")
+	case "clone":
+		if !a.cloneFromTeamHost(rest) {
+			return ask("git clone from a host that isn't the team's GitLab")
+		}
+	case "fetch", "pull", "ls-remote":
+		if !a.fetchFromTeamHost(rest) {
+			return ask("git " + sub + " from a host that isn't the team's GitLab")
+		}
 	case "remote":
 		if ops := operands(args[1:]); len(ops) > 0 && slices.Contains([]string{"add", "set-url", "remove", "rm"}, ops[0].val) {
 			return ask("changing remotes")
@@ -2324,6 +2522,9 @@ func BashAllowed(command string, ctx Context) Decision {
 		return Decision{Allow: false, Reason: "very long command"}
 	}
 	for _, rule := range alwaysAsk {
+		if afterSignOff[rule.why] && len(ctx.PushBranches) > 0 {
+			continue
+		}
 		if rule.re.MatchString(cmd) {
 			return Decision{Allow: false, Reason: rule.why}
 		}
