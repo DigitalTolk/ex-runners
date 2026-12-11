@@ -39,8 +39,8 @@ type CatalogRow struct {
 // the point is to REPLACE several reads, not to dump a service file whole.
 const (
 	LookupMaxRows       = 20
-	LookupMaxBlockLines = 160
-	LookupMaxBlockChars = 9000
+	LookupMaxBlockLines = 600
+	LookupMaxBlockChars = 20000
 	LookupMaxEnums      = 8
 	LookupMaxEnumLines  = 40
 )
@@ -437,6 +437,14 @@ func Lookup(in LookupInput) (text string, isError bool) {
 
 	if query != "" {
 		hits := SearchCatalog(rows, query, in.Service)
+		if len(hits) == 0 && in.Service != "" {
+			// A wrong service guess shouldn't cost another call: look across
+			// every service before saying nothing matches.
+			if all := SearchCatalog(rows, query, ""); len(all) > 0 {
+				parts = append(parts, "nothing in service "+in.Service+"; searched every service instead.")
+				hits, in.Service = all, ""
+			}
+		}
 		if len(hits) == 0 {
 			scope, drop := "", ""
 			if in.Service != "" {

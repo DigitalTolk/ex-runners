@@ -328,18 +328,18 @@ func TestFindEndpointBlockSkipsUnreadableYAMLAndStopsAtTopLevelKey(t *testing.T)
 
 func TestCapsRunawayBlockAndSaysWhereTheRestLives(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "svc.yaml", "eps:\n  - id: big.one\n"+strings.Repeat("    k: v\n", 200))
+	write(t, dir, "svc.yaml", "eps:\n  - id: big.one\n"+strings.Repeat("    k: v\n", 700))
 	write(t, dir, "_catalog.tsv", "big.one\tGET /big\tread-only\tuser\tBig block\tbig\n")
 	block := FindEndpointBlock(dir, "big.one")
 	if block == nil || !block.Truncated {
 		t.Fatalf("block = %+v", block)
 	}
-	if n := len(strings.Split(block.Text, "\n")); n != LookupMaxBlockLines {
+	if n := len(strings.Split(block.Text, "\n")); LookupMaxBlockLines != 600 || n != LookupMaxBlockLines {
 		t.Errorf("lines = %d", n)
 	}
 	text, _ := Lookup(LookupInput{Dir: dir, Slug: "svc", RouteID: "big.one"})
-	mustContain(t, text, "block truncated at 160 lines")
-	mustContain(t, text, "… (block truncated at 160 lines; the rest is in "+filepath.Join(dir, "svc.yaml")+" from line 2)")
+	mustContain(t, text, "block truncated at 600 lines")
+	mustContain(t, text, "… (block truncated at 600 lines; the rest is in "+filepath.Join(dir, "svc.yaml")+" from line 2)")
 }
 
 func TestEnumRefsCapsHowManyEnumsOneBlockPulls(t *testing.T) {
@@ -556,12 +556,12 @@ func TestFindEndpointBlockJSSemantics(t *testing.T) {
 }
 
 func TestFindEndpointBlockCharCapCountsCharacters(t *testing.T) {
-	// 205-character lines of two-byte text: the 9000-char cap stops after 43
-	// of them (a byte count would stop at about half that). Golden: 44 lines.
+	// 205-character lines of two-byte text: the 20000-char cap stops after 97
+	// of them (a byte count would stop at about half that). Golden: 98 lines.
 	dir := t.TempDir()
-	write(t, dir, "s.yaml", "- id: big.c\n"+strings.Repeat("  k: "+strings.Repeat("\u00e9", 200)+"\n", 60))
+	write(t, dir, "s.yaml", "- id: big.c\n"+strings.Repeat("  k: "+strings.Repeat("\u00e9", 200)+"\n", 120))
 	b := FindEndpointBlock(dir, "big.c")
-	if b == nil || !b.Truncated || len(strings.Split(b.Text, "\n")) != 44 {
+	if b == nil || !b.Truncated || len(strings.Split(b.Text, "\n")) != 98 {
 		t.Fatalf("block truncated=%v lines=%d", b != nil && b.Truncated, len(strings.Split(b.Text, "\n")))
 	}
 }
@@ -648,5 +648,33 @@ func TestReadOptional(t *testing.T) {
 	}
 	if _, ok := ReadOptional(dir); ok {
 		t.Error("a directory is not a doc file")
+	}
+}
+
+// A service guess with no hits costs no extra call: the query runs across
+// every service and says so; with nothing anywhere the old miss stands.
+func TestLookupScopedMissFallsBackToEveryService(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "_catalog.tsv", "a.one\tGET /1\tread-only\tuser\tmeeting list\tmeeting\nb.two\tGET /2\tread-only\tuser\tbilling board\tbilling\n")
+	write(t, dir, "svc.yaml", "- id: a.one\n  p: 1\n- id: b.two\n  p: 2\n")
+	text, isErr := Lookup(LookupInput{Dir: dir, Slug: "svc", Query: "meeting", Service: "b"})
+	if isErr || !strings.HasPrefix(text, "nothing in service b; searched every service instead.\n"+`1 svc endpoint(s) match "meeting"`) {
+		t.Errorf("fallback = %q %v", text, isErr)
+	}
+	// The one hit's contract comes along, as for an unscoped query.
+	mustContain(t, text, "a.one | GET /1 | read-only | meeting list")
+	mustContain(t, text, "--- contract: a.one")
+	mustNotContain(t, text, "b.two")
+	mustNotContain(t, text, "drop the service scope")
+
+	// A hit inside the service needs no fallback.
+	in, _ := Lookup(LookupInput{Dir: dir, Slug: "svc", Query: "billing", Service: "b"})
+	mustNotContain(t, in, "searched every service")
+	mustContain(t, in, "--- contract: b.two")
+
+	// Nothing anywhere: the scoped miss with its hint, no fallback note.
+	miss, isErr := Lookup(LookupInput{Dir: dir, Slug: "svc", Query: "zzzz", Service: "b"})
+	if isErr || miss != `no svc endpoints match "zzzz" in service b. Try fewer or different words, or drop the service scope.` {
+		t.Errorf("miss = %q %v", miss, isErr)
 	}
 }

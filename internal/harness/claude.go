@@ -157,6 +157,9 @@ func writeMCPConfig(opts RunOptions) (string, error) {
 	return path, os.WriteFile(path, jsonBytes(doc), 0o600)
 }
 
+// noHooksSettings turns off every hook for an agent run.
+const noHooksSettings = `{"disableAllHooks":true}`
+
 func claudeArgs(a protocol.Assignment, opts RunOptions, mcpConfigPath string) []string {
 	args := []string{
 		"-p",
@@ -166,6 +169,12 @@ func claudeArgs(a protocol.Assignment, opts RunOptions, mcpConfigPath string) []
 		"--mcp-config",
 		mcpConfigPath,
 		"--strict-mcp-config",
+		// The developer's own hooks (session-start checks from their plugins)
+		// are for their interactive sessions: run for every agent run they
+		// held each one up for over a minute before its first turn. The rest
+		// of their settings (auth, model gateway env) still apply.
+		"--settings",
+		noHooksSettings,
 		"--allowedTools",
 		allowedTools,
 		"--disallowedTools",

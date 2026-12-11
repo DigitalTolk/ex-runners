@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"github.com/DigitalTolk/ex-runners/internal/textutil"
 	"os"
@@ -656,4 +657,24 @@ func slimTail(codexHome string) string {
 		out += "\n[[skills.config]]\npath = " + tomlString(filepath.Join(codexHome, "skills", ".system", skill, "SKILL.md")) + "\nenabled = false\n"
 	}
 	return out
+}
+
+// Every claude run turns off the developer's hooks, whatever the mode: a
+// session-start hook from their plugins held each run up for over a minute.
+func TestClaudeRunsWithoutHooks(t *testing.T) {
+	var settings map[string]any
+	if err := json.Unmarshal([]byte(noHooksSettings), &settings); err != nil || len(settings) != 1 || settings["disableAllHooks"] != true {
+		t.Fatalf("settings = %v (%v)", settings, err)
+	}
+	for _, mode := range []string{"direct", "task", "watch", "scheduled"} {
+		a := protocol.Assignment{Mode: mode}
+		if mode == "task" {
+			a.Task = &protocol.TaskSpec{ID: "t1"}
+		}
+		args := claudeArgs(a, RunOptions{}, "/w/mcp.json")
+		i := slices.Index(args, "--settings")
+		if i < 0 || i+1 >= len(args) || args[i+1] != noHooksSettings || slices.Index(args[i+1:], "--settings") >= 0 {
+			t.Errorf("%s: args = %q", mode, args)
+		}
+	}
 }

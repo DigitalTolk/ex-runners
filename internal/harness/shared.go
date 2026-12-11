@@ -207,8 +207,9 @@ func connectorRules() []string {
 		`  is silently IGNORED and returns the FULL set.`,
 		`- Empty result: at most two follow-ups (drop the most suspect filter, then fix that one per the`,
 		`  contract). Still empty → the answer is "none found", stated with the filters you used.`,
-		`- Who the invoker is on a service: the connector's _identity.json — grep ONE field, never read`,
-		`  it whole or call auth/me-style endpoints to find out.`,
+		`- Who the invoker is on a service: the attach note names their ids, email and name: use them.`,
+		`  For another field, grep ONE field of _identity.json; never read it whole or call auth/me-style`,
+		`  endpoints to find out.`,
 	}
 }
 
