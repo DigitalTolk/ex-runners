@@ -239,6 +239,7 @@ func TestRunCodexWarmTaskRunWithOverrides(t *testing.T) {
 		SearchPath:      searchPath,
 		WorkDir:         work,
 		Cwd:             repo,
+		Env:             []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=credential.https://gitlab.example.com.helper", "CODEX_HOME=/elsewhere", "CI=false", "PATH=/elsewhere"},
 		MCPServer:       MCPServerCmd{Command: "node"},
 		ResumeSessionID: "th-1",
 		PromptOverride:  override,
@@ -255,6 +256,12 @@ func TestRunCodexWarmTaskRunWithOverrides(t *testing.T) {
 	}
 	if got := f.cwd(); got != realPath(t, repo) {
 		t.Errorf("cwd = %s", got)
+	}
+	// The run's extra env (a task's git sign-in) reaches codex and so every
+	// command it runs; the runner's own settings still win over it.
+	if env := f.env(); env["GIT_CONFIG_COUNT"] != "1" || env["GIT_CONFIG_KEY_0"] != "credential.https://gitlab.example.com.helper" || env["CODEX_HOME"] != filepath.Join(work, "codex-home") ||
+		env["CI"] != "true" || env["PATH"] != searchPath {
+		t.Errorf("env = %v", env)
 	}
 	wantConfig := `# Generated per-run by the Ex runner. Deleted with the run.
 model = "gpt-5-codex"

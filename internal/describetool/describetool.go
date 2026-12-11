@@ -109,7 +109,9 @@ func DescribeToolUse(toolName string, input map[string]any) string {
 		}
 		return fmt.Sprintf("publish test plan — %s, %d step%s", url, steps, plural)
 	case "mcp__ex__request_mr", "request_mr":
-		return "request the merge request (push + MR after sign-off)"
+		return "ask for sign-off to push and open the merge request"
+	case "mcp__ex__record_mrs", "record_mrs":
+		return "record the merge request links"
 	case "mcp__ex__task_state", "task_state":
 		state := str("state")
 		if state == "" {

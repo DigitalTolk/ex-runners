@@ -67,6 +67,9 @@ type Env struct {
 	// checkout the task permission profile is scoped to.
 	TaskID, TaskDir, TaskProject string
 	TaskRepos                    []taskRepoEnv
+	// GitHosts are the task's GitLab hosts (EX_GIT_HOSTS): git clone may
+	// reach only these without a card.
+	GitHosts []string
 	// WorkspaceRoot is where the project registry lives.
 	WorkspaceRoot string
 	// AutoAllow: harness tool classes the invoker pre-approved for this agent
@@ -111,6 +114,11 @@ func LoadEnv(getenv func(string) string, cwd string) Env {
 			e.AutoAllow[s] = true
 		}
 	}
+	for _, h := range strings.Split(getenv("EX_GIT_HOSTS"), ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			e.GitHosts = append(e.GitHosts, h)
+		}
+	}
 	var repos []taskRepoEnv
 	if json.Unmarshal([]byte(getenv("EX_TASK_REPOS")), &repos) == nil {
 		for _, r := range repos {
@@ -148,7 +156,7 @@ func toolClass(toolName string) string {
 
 // taskOnly tools make sense only inside a task run — hidden elsewhere so a
 // plain chat run never sees "request_mr".
-var taskOnly = map[string]bool{"publish_test_plan": true, "request_mr": true, "task_state": true, "register_project_commands": true}
+var taskOnly = map[string]bool{"publish_test_plan": true, "request_mr": true, "record_mrs": true, "task_state": true, "register_project_commands": true}
 
 // gatedHidden: every tool that emits a message/action outward. In gated
 // modes the mode owns delivery, so none of these are offered — the agent's

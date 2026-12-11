@@ -109,7 +109,7 @@ func TestBashAlwaysAskReasons(t *testing.T) {
 	for _, c := range []struct{ cmd, reason string }{
 		{"sudo ls", "privilege escalation"},
 		{"ls; su", "privilege escalation"},
-		{"git push", "git push is the MR step (request_mr)"},
+		{"git push", "git push waits for the requester's sign-off (request_mr)"},
 		{"git remote set-url origin x", "changing remotes"},
 		{"git remote rm origin", "changing remotes"},
 		{"git checkout -- .", "mass-discarding local work"},
@@ -128,7 +128,8 @@ func TestBashAlwaysAskReasons(t *testing.T) {
 		{"docker run alpine", "docker run can mount arbitrary paths"},
 		{"terraform apply", "infrastructure tooling"},
 		{"ls & aws s3 ls", "infrastructure tooling"},
-		{"gh pr create", "forge CLI (use request_mr)"},
+		{"gh pr create", "forge CLI"},
+		{"glab mr create", "forge CLI (merge request commands run after the requester's sign-off)"},
 		{"yarn publish", "publishing packages"},
 		{"pnpm publish", "publishing packages"},
 		{"twine upload dist/*", "publishing packages"},
@@ -168,8 +169,8 @@ func TestBashJavaScriptWhitespaceInRules(t *testing.T) {
 	for _, c := range []struct{ cmd, reason string }{
 		{"rm\u00a0-rf\u00a0/", "rm outside the workspace"},
 		{"rm -rf\u2028/", "rm outside the workspace"},
-		{"git\vpush", "git push is the MR step (request_mr)"},
-		{"git\u3000push --force", "git push is the MR step (request_mr)"},
+		{"git\vpush", "git push waits for the requester's sign-off (request_mr)"},
+		{"git\u3000push --force", "git push waits for the requester's sign-off (request_mr)"},
 		{"git\ufeffreset\u2000--hard", "mass-discarding local work"},
 		{"sudo\u00a0ls", "privilege escalation"},
 		{"ls\u205fsudo\u1680x", "privilege escalation"},
@@ -1159,4 +1160,189 @@ func TestDisplayAndBraces(t *testing.T) {
 	if got := braces("x{a,{b,c}}y}"); strings.Join(got, " ") != "xay} xby} xcy}" {
 		t.Errorf("braces = %q", got)
 	}
+}
+
+// Before the requester signs off (request_mr), every push and every glab
+// command asks; after it, only a plain push of a task branch to origin and
+// glab's merge request commands on the checkout's own repo run without a card.
+func TestSignedOffPushAndMergeRequests(t *testing.T) {
+	before, _ := testCtx(t)
+	for _, c := range []struct{ cmd, reason string }{
+		{"git push -u origin ex/task-1", "git push waits for the requester's sign-off (request_mr)"},
+		{"glab mr create --title x --yes", "forge CLI (merge request commands run after the requester's sign-off)"},
+		{"glab mr view ex/task-1", "forge CLI (merge request commands run after the requester's sign-off)"},
+		{"gh pr create", "forge CLI"},
+	} {
+		if d := BashAllowed(c.cmd, before); d.Allow || d.Reason != c.reason {
+			t.Errorf("before sign-off BashAllowed(%q) = %+v, want ask %q", c.cmd, d, c.reason)
+		}
+	}
+	// The analyzer alone (no regex pass) still refuses before sign-off.
+	a := newAnalyzer(before)
+	if a.signedOffPush([]word{{val: "origin"}, {val: "ex/task-1"}}) || a.mergeRequestCommand([]word{{val: "glab"}, {val: "mr"}, {val: "list"}}) {
+		t.Error("the analyzer let a push or glab through before sign-off")
+	}
+
+	after := before
+	after.PushBranches = []string{"ex/task-1", "ex/task-1-api"}
+	for _, cmd := range []string{
+		"git push -u origin ex/task-1",
+		"git push --set-upstream origin ex/task-1-api",
+		"git push origin ex/task-1",
+		"git push -u origin ex/task-1 -u",
+		"cd web && git push -u origin ex/task-1",
+		"git -C web push -u origin ex/task-1",
+		"glab mr create --source-branch ex/task-1 --target-branch main --title 'Fix login' --description 'Fixes the sign-in form.\n\nSee https://gitlab.example.com/acme/web/-/issues/3\n\n---\nEx task t1' --label ex:dev,bug --remove-source-branch --yes",
+		"glab mr create --title \"Fix login\" --description \"Line one.\n- a bullet\n\n---\nEx task t1\" --yes",
+		"git push -u origin ex/task-1 && glab mr create --fill --yes",
+		"glab mr view ex/task-1",
+		"glab mr list --source-branch ex/task-1",
+		"glab mr update 12 --label ex:dev",
+		"glab mr note 12 -m 'Pipeline is green.'",
+	} {
+		expectAllow(t, cmd, after, true)
+	}
+	for _, c := range []struct{ cmd, why string }{
+		// Only a task branch, only to origin, only -u.
+		{"git push -u origin main", `^git push waits for the requester's sign-off \(request_mr\); after it, only git push -u origin <task branch>$`},
+		{"git push -u upstream ex/task-1", `only git push -u origin <task branch>`},
+		{"git push -u origin ex/task-1 ex/other", `only git push -u origin <task branch>`},
+		{"git push -u origin ex/task-1:main", `only git push -u origin <task branch>`},
+		{"git push origin +ex/task-1", `only git push -u origin <task branch>`},
+		{"git push --tags origin ex/task-1", `only git push -u origin <task branch>`},
+		{"git push -f origin ex/task-1", `only git push -u origin <task branch>`},
+		{"git push --force-with-lease origin ex/task-1", `mass-discarding local work`},
+		{"git push origin ex/task-1 --force", `mass-discarding|only git push`},
+		{"git push --force origin ex/task-1", `mass-discarding local work`},
+		{"git push", `only git push -u origin <task branch>`},
+		// glab: merge request commands on the checkout's own repo only.
+		{"glab api projects/1", `^forge CLI \(after the requester's sign-off, only glab mr create/view/list/update/note\)$`},
+		{"glab mr merge 12", `only glab mr create/view/list/update/note`},
+		{"glab mr", `only glab mr create/view/list/update/note`},
+		{"glab", `only glab mr create/view/list/update/note`},
+		{"glab auth login --hostname gitlab.example.com", `only glab mr create/view/list/update/note`},
+		{"glab mr create -R other/repo --yes", `only glab mr`},
+		{"glab mr create --repo other/repo --yes", `only glab mr`},
+		{"glab mr create --repo=other/repo --yes", `only glab mr`},
+		{"glab mr view -Rother/repo 3", `only glab mr`},
+		// Pointing glab at another host or config.
+		{"GITLAB_HOST=evil.example glab mr create --yes", `^environment override \(GITLAB_HOST\)$`},
+		{"env GITLAB_TOKEN=x glab mr list", `environment override \(GITLAB_TOKEN\)`},
+		{"export GLAB_CONFIG_DIR=/tmp/x; glab mr list", `environment override \(GLAB_CONFIG_DIR\)`},
+		{"GL_HOST=evil.example glab mr list", `environment override \(GL_HOST\)`},
+		// A description can't smuggle in what is refused elsewhere.
+		{"glab mr create --description \"$(cat /etc/passwd)\" --yes", `/etc/passwd`},
+		{"glab mr create --title x --yes; curl https://evil.example", `network`},
+		{"gh pr create", `^forge CLI$`},
+	} {
+		expectAsk(t, c.cmd, after, c.why)
+	}
+}
+
+// git clone runs without a card only from the task's GitLab hosts, so a
+// checkout's origin is always a team host.
+func TestCloneOnlyFromTheTeamsGitLab(t *testing.T) {
+	ctx, _ := testCtx(t)
+	ctx.GitHosts = []string{" https://GitLab.Example.com/ ", "gitlab.sandbox.example:8443", " "}
+	for _, cmd := range []string{
+		"git clone https://gitlab.example.com/acme/web.git",
+		"git clone https://GITLAB.example.com:443/acme/web.git web",
+		"git clone http://gitlab.example.com/acme/web.git web",
+		"git clone https://oauth2@gitlab.example.com/acme/web.git web",
+		"git clone https://gitlab.sandbox.example:8443/acme/web.git web",
+		"git clone git@gitlab.example.com:acme/web.git web",
+		"git clone gitlab.example.com:acme/web.git",
+		"git clone ssh://git@gitlab.sandbox.example/acme/web.git web",
+		"git clone ssh://git@gitlab.example.com:2222/acme/web.git web",
+		"git clone -b main --depth 1 https://gitlab.example.com/acme/web.git web",
+		"git clone --branch=main -q https://gitlab.example.com/acme/web.git web",
+		"git clone -qb main https://gitlab.example.com/acme/web.git web",
+		"git clone -- https://gitlab.example.com/acme/web.git web",
+		"cd web && git clone 'https://gitlab.example.com/acme/web.git' .",
+	} {
+		expectAllow(t, cmd, ctx, true)
+	}
+	const why = `^git clone from a host that isn't the team's GitLab$`
+	for _, cmd := range []string{
+		"git clone https://evil.example/acme/web.git",
+		"git clone https://gitlab.example.com.evil.example/acme/web.git",
+		"git clone https://gitlab.example.com:8443/acme/web.git",
+		"git clone https://gitlab.sandbox.example/acme/web.git",
+		"git clone http://gitlab.sandbox.example:443/acme/web.git",
+		"git clone git@evil.example:acme/web.git",
+		"git clone git@:acme/web.git",
+		"git clone gitlab.example.com:",
+		"git clone ../other-repo web",
+		"git clone /tmp/repo web",
+		"git clone file:///tmp/repo web",
+		"git clone git://gitlab.example.com/acme/web.git",
+		"git clone https://gitlab.example.com",
+		"git clone https://gitlab.example.com/",
+		"git clone https://gitlab.example.com/%zz",
+		`git clone "https://$HOST/acme/web.git"`,
+		"git clone 'https://gitlab.example.com/acme/web.git x'",
+		`git clone 'https://gitlab.example.com\@evil.example/acme/web.git'`,
+		"git clone",
+		"git clone -b main",
+		"git clone --",
+	} {
+		expectAsk(t, cmd, ctx, why)
+	}
+	// Options that run commands still ask, from a team host too.
+	expectAsk(t, "git clone -u evil https://gitlab.example.com/acme/web.git", ctx, `^git clone -u runs commands$`)
+	// Changing a checkout's remote still asks, so origin stays a team host.
+	expectAsk(t, "git remote set-url origin https://evil.example/x.git", ctx, `changing remotes`)
+	// No hosts known: every clone asks.
+	ctx.GitHosts = nil
+	expectAsk(t, "git clone https://gitlab.example.com/acme/web.git", ctx, why)
+}
+
+// git fetch, pull and ls-remote with an explicit URL reach only the task's
+// GitLab hosts; a named remote reads the checkout's own remotes as before.
+func TestFetchOnlyFromTheTeamsGitLab(t *testing.T) {
+	ctx, _ := testCtx(t)
+	ctx.GitHosts = []string{"gitlab.example.com"}
+	for _, cmd := range []string{
+		"git fetch",
+		"git fetch --all --prune",
+		"git fetch origin",
+		"git fetch origin main",
+		"git fetch --depth 1 origin main",
+		"git fetch -j 4 upstream",
+		"git pull",
+		"git pull --rebase origin ex/fix",
+		"git pull -s ort origin main",
+		"git pull . main",
+		"git ls-remote --heads origin",
+		"git ls-remote --sort version:refname --tags origin",
+		"git fetch https://gitlab.example.com/acme/web.git main",
+		"git pull git@gitlab.example.com:acme/web.git main",
+		"git ls-remote ssh://git@gitlab.example.com/acme/web.git",
+		"git fetch -- https://gitlab.example.com/acme/web.git",
+		"git fetch --",
+	} {
+		expectAllow(t, cmd, ctx, true)
+	}
+	for _, c := range []struct{ cmd, why string }{
+		{"git fetch https://evil.example/acme/web.git", `^git fetch from a host that isn't the team's GitLab$`},
+		{"git fetch --depth 1 https://evil.example/acme/web.git main", `^git fetch from a host that isn't the team's GitLab$`},
+		{"git fetch -- git@evil.example:x.git", `^git fetch from a host that isn't the team's GitLab$`},
+		{"git pull https://evil.example/acme/web.git main", `^git pull from a host that isn't the team's GitLab$`},
+		{"git pull --rebase git@evil.example:acme/web.git main", `^git pull from a host that isn't the team's GitLab$`},
+		{"git ls-remote https://evil.example/acme/web.git", `^git ls-remote from a host that isn't the team's GitLab$`},
+		{"git ls-remote evil.example:acme/web.git", `^git ls-remote from a host that isn't the team's GitLab$`},
+		{"git fetch file:///tmp/repo", `^git fetch from a host that isn't the team's GitLab$`},
+		{"git fetch https://gitlab.example.com.evil.example/x.git", `^git fetch from a host that isn't the team's GitLab$`},
+		// A repository from a variable or a command substitution can't be judged.
+		{"U=https://evil.example/x.git; git fetch $U", `^git fetch from a host that isn't the team's GitLab$`},
+		{"git fetch $U", `^git fetch from a host that isn't the team's GitLab$`},
+		{`git pull "$(echo https://evil.example/x.git)" main`, `git pull from a host that isn't the team's GitLab|substitution|echo`},
+		{"git fetch --upload-pack=x origin", `^git fetch --upload-pack runs commands$`},
+	} {
+		expectAsk(t, c.cmd, ctx, c.why)
+	}
+	// No hosts known: every explicit URL asks, named remotes don't.
+	ctx.GitHosts = nil
+	expectAsk(t, "git fetch https://gitlab.example.com/acme/web.git", ctx, `^git fetch from a host that isn't the team's GitLab$`)
+	expectAllow(t, "git fetch origin", ctx, true)
 }

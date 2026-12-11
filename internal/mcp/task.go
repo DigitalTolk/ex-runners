@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,13 +17,10 @@ import (
 
 // Coding-task tools (plan-coding-agent.md).
 
-// seams over the workspace's git/forge/dev-server plumbing.
+// seams over the workspace's dev-server plumbing.
 var (
-	startDevServer     = workspace.StartDevServer
-	stopDevServer      = workspace.StopDevServer
-	branchHasChanges   = workspace.BranchHasChanges
-	pushBranch         = workspace.PushBranch
-	createMergeRequest = workspace.CreateMergeRequest
+	startDevServer = workspace.StartDevServer
+	stopDevServer  = workspace.StopDevServer
 )
 
 func lastSegment(p string) string {
@@ -62,7 +60,7 @@ func (s *Server) privateDir() string {
 // invoker's standing "always allow shell"; anything else raises a card that
 // shows the exact command. publish_test_plan used to start it unseen.
 func (s *Server) allowDevCommand(name, cmd string) string {
-	d := taskpolicy.BashAllowed(cmd, taskpolicy.Context{TaskDir: s.env.TaskDir, StateDir: s.env.WorkDir})
+	d := taskpolicy.BashAllowed(cmd, taskpolicy.Context{TaskDir: s.env.TaskDir, StateDir: s.env.WorkDir, GitHosts: s.env.GitHosts})
 	if d.Allow && !s.touchesProtected(cmd) {
 		return ""
 	}
@@ -186,12 +184,11 @@ func (s *Server) publishTestPlan(args map[string]any) toolResult {
 	return ok(stringOr(res.data["text"], "published") + extra)
 }
 
-type mrOutcome struct {
-	path, url, err string
-	changed        bool
-	existed        bool
-}
-
+// requestMR is the sign-off gate before anything leaves this machine. The
+// requester signs off on the task card (or on the approval card it raises);
+// then this run may push the task branches, and the answer tells the agent
+// how to push and open each merge request itself with git and glab, with
+// the title and description Ex wants, and to record the links (record_mrs).
 func (s *Server) requestMR(args map[string]any) toolResult {
 	if s.env.TaskID == "" || s.env.TaskDir == "" {
 		return fail("request_mr only works inside a coding task run")
@@ -230,15 +227,13 @@ func (s *Server) requestMR(args map[string]any) toolResult {
 	if status != "approved" {
 		return fail(stringOr(res.data["message"], status) + " [retryable=false]")
 	}
-	cred, has := s.connector("gitlab")
-	if !has || cred.Token == "" {
-		return fail("no GitLab connector is attached to this run — the requester must install the gitlab connector (Connectors page) with a token that has api + write_repository scopes, then reply here to retry [retryable=false]")
-	}
 	if len(s.env.TaskRepos) == 0 {
-		return fail("no repo checkouts are known for this run — report the workspace state first and retry")
+		return fail("no repos are known for this run — report the workspace state first and retry")
 	}
-	host := workspace.GitHostFromBaseURL(cred.BaseURL)
-	gc := workspace.GitCred{Host: host, Token: cred.Token}
+	s.mu.Lock()
+	s.signedOff = true
+	s.mu.Unlock()
+
 	labels := []string{"ex:dev"}
 	if l, isList := res.data["labels"].([]any); isList {
 		labels = stringList(l)
@@ -278,101 +273,92 @@ func (s *Server) requestMR(args map[string]any) toolResult {
 		}
 		return stringOr(res.data["mrDescription"], "")
 	}
-	ctx := context.Background()
-	var results []mrOutcome
+	title := func(r taskRepoEnv) string { return stringOr(res.data["mrTitle"], r.Branch) }
+	// No base: glab targets the default branch. No labels: no --label.
+	glabCmd := func(r taskRepoEnv) string {
+		cmd := "glab mr create --source-branch " + r.Branch
+		if r.Base != "" {
+			cmd += " --target-branch " + r.Base
+		}
+		cmd += " --title <title> --description <description>"
+		if len(labels) > 0 {
+			cmd += " --label " + strings.Join(labels, ",")
+		}
+		return cmd + " --remove-source-branch --yes"
+	}
+	var b strings.Builder
+	b.WriteString("Signed off: you may push now. For each repo below that has commits beyond its base (skip the others), in its folder:\n" +
+		"1. git push -u origin <branch> (never --force).\n" +
+		"2. Open its merge request with the glab command given for it, passing its title and description (quoted for the shell); " +
+		"if glab says one is already open, glab mr view <branch> gives its link.\n" +
+		"3. record_mrs with every link, then post a one-line wrap-up (what changed, the links) and end your turn.\n" +
+		"If a push or glab fails, say why in the thread instead of retrying blindly.\n")
 	for _, r := range s.env.TaskRepos {
-		changed, err := branchHasChanges(ctx, r.Dir, r.Base, &gc)
-		if err == nil && !changed {
-			results = append(results, mrOutcome{path: r.Path})
-			continue
+		base := r.Base
+		if base == "" {
+			base = "the repo's default branch"
 		}
-		if err == nil {
-			_, err = pushBranch(ctx, r.Dir, r.Path, r.Branch, gc, protocol.NopLogger)
-		}
-		var mr workspace.MergeRequestResult
-		if err == nil {
-			mr, err = createMergeRequest(ctx, workspace.MergeRequestInput{
-				Host:         host,
-				APIBase:      cred.BaseURL,
-				Token:        cred.Token,
-				ProjectPath:  r.Path,
-				SourceBranch: r.Branch,
-				TargetBranch: r.Base,
-				Title:        stringOr(res.data["mrTitle"], r.Branch),
-				Description:  mrBody(r.Path),
-				Labels:       labels,
-			})
-		}
-		if err != nil {
-			results = append(results, mrOutcome{path: r.Path, changed: true, err: err.Error()})
-			continue
-		}
-		results = append(results, mrOutcome{path: r.Path, url: mr.URL, changed: true, existed: mr.Existed})
+		fmt.Fprintf(&b, "\n## %s\n- folder: %s\n- branch: %s → %s\n- glab: %s\n- title: %s\n- description:\n%s\n", r.Path, r.Dir, r.Branch, base, glabCmd(r), title(r), mrBody(r.Path))
 	}
-	var opened, failed []mrOutcome
-	for _, x := range results {
-		if x.url != "" {
-			opened = append(opened, x)
-		}
-		if x.err != "" {
-			failed = append(failed, x)
-		}
+	return ok(b.String())
+}
+
+// pushBranches are the task branches this run may push: all of them once
+// the requester signed off (request_mr), none before.
+func (s *Server) pushBranches() []string {
+	s.mu.Lock()
+	signedOff := s.signedOff
+	s.mu.Unlock()
+	if !signedOff {
+		return nil
 	}
-	if len(opened) == 0 {
-		why := "no repo has commits beyond its base — commit your work first"
-		if len(failed) > 0 {
-			parts := []string{}
-			for _, f := range failed {
-				parts = append(parts, lastSegment(f.path)+": "+f.err)
-			}
-			why = strings.Join(parts, "; ")
-		}
-		return fail("push/MR failed: " + why + " — fix the cause and call request_mr again")
+	var out []string
+	for _, r := range s.env.TaskRepos {
+		out = append(out, r.Branch)
 	}
-	allExisted := true
+	return out
+}
+
+// recordMRs records the merge requests the agent opened: the task moves to
+// mr_created and its thread gets the links.
+func (s *Server) recordMRs(args map[string]any) toolResult {
+	if s.env.TaskID == "" || s.env.TaskDir == "" {
+		return fail("record_mrs only works inside a coding task run")
+	}
+	raw, _ := args["mrs"].([]any)
 	links, summaries, reported := []string{}, []string{}, []map[string]any{}
-	for _, x := range opened {
-		allExisted = allExisted && x.existed
-		links = append(links, lastSegment(x.path)+" → "+x.url)
-		summaries = append(summaries, x.path+": "+x.url)
-		reported = append(reported, map[string]any{"path": x.path, "mr_url": x.url, "changed": true})
+	for _, item := range raw {
+		m, _ := item.(map[string]any)
+		ref, link := str(m, "repo"), strings.TrimSpace(str(m, "url"))
+		r := s.taskRepoFor(ref)
+		if r == nil {
+			return fail(fmt.Sprintf("%q is not one of this task's repos", ref))
+		}
+		if !mergeRequestLink.MatchString(link) {
+			return fail(fmt.Sprintf("%q is not a GitLab merge request link (…/-/merge_requests/<n>)", link))
+		}
+		links = append(links, lastSegment(r.Path)+" → "+link)
+		summaries = append(summaries, r.Path+": "+link)
+		reported = append(reported, map[string]any{"path": r.Path, "mr_url": link, "changed": true})
+	}
+	if len(reported) == 0 {
+		return fail("record_mrs needs mrs: one {repo, url} per merge request you opened")
 	}
 	plural := "s"
-	if len(opened) == 1 {
+	if len(reported) == 1 {
 		plural = ""
 	}
-	verb := "created"
-	if allExisted {
-		verb = "already open"
-	}
-	note := fmt.Sprintf("🔀 Merge request%s %s: %s", plural, verb, strings.Join(links, " · "))
-	if len(failed) > 0 {
-		names := []string{}
-		for _, f := range failed {
-			names = append(names, lastSegment(f.path))
-		}
-		note += " — ⚠️ failed for " + strings.Join(names, ", ")
-	}
+	note := fmt.Sprintf("🔀 Merge request%s: %s", plural, strings.Join(links, " · "))
 	rep := s.callBackend(http.MethodPost, "/api/v1/agent/run/coding-task/report", map[string]any{"state": "mr_created", "repos": reported, "note": note})
-	stopDevServer(s.privateDir(), protocol.NopLogger, "")
-	summaryText := strings.Join(summaries, "; ")
 	if !rep.ok {
-		return ok(fmt.Sprintf("merge request(s) opened (%s), but recording them failed: %s. Post the links in the thread.", summaryText, describeFailure(rep.status, rep.data)))
+		return fail("recording the merge request(s) didn't go through, so post the links in the thread yourself. Server said: " + describeFailure(rep.status, rep.data))
 	}
-	found := "created"
-	if allExisted {
-		found = "found"
-	}
-	out := fmt.Sprintf("merge request%s %s: %s", plural, found, summaryText)
-	if len(failed) > 0 {
-		parts := []string{}
-		for _, f := range failed {
-			parts = append(parts, f.path+": "+f.err)
-		}
-		out += " — FAILED for " + strings.Join(parts, "; ") + " (fix and call request_mr again for those)"
-	}
-	return ok(out + " — the task is now mr_created and the thread has been told. Post a one-line wrap-up (what changed, the MR links) and end your turn.")
+	stopDevServer(s.privateDir(), protocol.NopLogger, "")
+	return ok(fmt.Sprintf("recorded: %s — the task is now mr_created and the thread has the links. Post a one-line wrap-up and end your turn.", strings.Join(summaries, "; ")))
 }
+
+// mergeRequestLink is a GitLab merge request's web address.
+var mergeRequestLink = regexp.MustCompile(`^https://[^\s/]+/\S+/-/merge_requests/\d+/?$`)
 
 func (s *Server) registerProjectCommands(args map[string]any) toolResult {
 	if s.env.TaskID == "" || s.env.TaskProject == "" {

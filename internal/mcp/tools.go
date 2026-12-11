@@ -516,6 +516,8 @@ func (s *Server) call(name string, args map[string]any) toolResult {
 		return s.publishTestPlan(args)
 	case "request_mr":
 		return s.requestMR(args)
+	case "record_mrs":
+		return s.recordMRs(args)
 	case "task_state":
 		if s.env.TaskID == "" {
 			return fail("task_state only works inside a coding task run")
@@ -593,7 +595,7 @@ func (s *Server) approvalPrompt(args map[string]any) toolResult {
 		// coding work (edits, package managers, tests, local git) is auto-
 		// approved — the approval card is for what reaches outside the
 		// workspace.
-		d := taskpolicy.Allows(toolName, input, taskpolicy.Context{TaskDir: s.env.TaskDir, StateDir: s.env.WorkDir})
+		d := taskpolicy.Allows(toolName, input, taskpolicy.Context{TaskDir: s.env.TaskDir, StateDir: s.env.WorkDir, PushBranches: s.pushBranches(), GitHosts: s.env.GitHosts})
 		if d.Allow {
 			return allow()
 		}

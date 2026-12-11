@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,7 +101,13 @@ func cwdOf(opts RunOptions) string {
 // harnessEnv is `{...process.env, PATH: searchPath, ...extra}`: os/exec keeps
 // the last value of a duplicated key, so appending overrides.
 func harnessEnv(searchPath string, extra ...string) []string {
-	return append(append(os.Environ(), "PATH="+searchPath), extra...)
+	return runEnv(searchPath, nil, extra...)
+}
+
+// runEnv puts the run's own pairs (RunOptions.Env) under PATH and the
+// harness's fixed pairs, so those always win.
+func runEnv(searchPath string, run []string, fixed ...string) []string {
+	return slices.Concat(os.Environ(), run, []string{"PATH=" + searchPath}, fixed)
 }
 
 // stderrKeep bounds the stderr kept for the failure log. The log shows the

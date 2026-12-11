@@ -354,7 +354,7 @@ func runCodex(a protocol.Assignment, opts RunOptions, sink EventSink, r *run, lo
 			extra = append(extra, k+"="+v) // forwarded to the MCP server via env_vars
 		}
 	}
-	cmd, stdout, stderr, err := spawn(opts.BinPath, args, cwdOf(opts), harnessEnv(opts.SearchPath, extra...), stdin)
+	cmd, stdout, stderr, err := spawn(opts.BinPath, args, cwdOf(opts), runEnv(opts.SearchPath, opts.Env, extra...), stdin)
 	if err != nil {
 		return protocol.RunOutcome{Reason: "spawn_failed: " + err.Error()}
 	}

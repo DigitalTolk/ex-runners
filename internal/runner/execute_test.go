@@ -2,9 +2,13 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -288,11 +292,9 @@ func TestConnectorsReachTheHarness(t *testing.T) {
 	if !strings.Contains(opts.MCPServer.Env["EX_CONNECTORS"], `"slug":"gitlab"`) {
 		t.Errorf("EX_CONNECTORS = %q", opts.MCPServer.Env["EX_CONNECTORS"])
 	}
-	if cred := gitlabCred([]connectors.Connector{{Slug: "gitlab", BaseURL: "https://gitlab.example/api/v4", Token: "t"}}); cred == nil || cred.Token != "t" {
-		t.Errorf("gitlabCred = %+v", cred)
-	}
-	if gitlabCred(nil) != nil {
-		t.Error("no gitlab row → no cred")
+	// A connector never becomes the run's git sign-in.
+	if opts.Env != nil {
+		t.Errorf("env = %v", opts.Env)
 	}
 	// A failed fetch downgrades to "no connectors".
 	e.fetchConnectors = func(context.Context, string, string) ([]connectors.Connector, error) { return nil, errors.New("down") }
@@ -302,52 +304,119 @@ func TestConnectorsReachTheHarness(t *testing.T) {
 	}
 }
 
+// fakeGlabOnPath puts an executable "glab" first on PATH, so the run's git
+// sign-in env (workspace.GlabGitEnv) has a GitLab CLI to point at.
+func fakeGlabOnPath(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	name := "glab"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 func TestCodingTaskRun(t *testing.T) {
+	fakeGlabOnPath(t)
+	t.Setenv("GITLAB_HOST", "") // ex's host is all there is
 	f := newFakeServer(t)
 	h := &fakeHarness{script: []func(harness.EventSink, *fakeRun, harness.RunOptions){succeed("done")}}
 	e := newExec(t, f, h)
-	project := filepath.Join(e.workspaceRoot, "cliffhub")
-	e.prepareWorkspace = func(_ context.Context, task *protocol.TaskSpec, _ *workspace.GitCred, _ protocol.Logger, root string) (workspace.PrepareResult, error) {
-		return workspace.PrepareResult{
-			ProjectDir: project,
-			Note:       "📦 Workspace ready",
-			Repos: []workspace.PreparedRepo{
-				{Path: "acme/web", Role: "frontend", Dir: filepath.Join(project, "web"), Branch: "ex/fix", BaseBranch: "main", Cloned: true},
-				{Path: "acme/api", Role: "backend", Error: "clone failed"},
-			},
-		}, nil
-	}
-	task := &protocol.TaskSpec{ID: "t1", ProjectKey: "cliffhub", ProjectName: "CliffHub", Title: "Fix login", Kind: "bug", State: "created"}
+	project := workspace.ProjectDir(e.workspaceRoot, "cliffhub")
+	task := &protocol.TaskSpec{ID: "t1", ProjectKey: "cliffhub", ProjectName: "CliffHub", Title: "Fix login", Kind: "bug", State: "created", GitHost: "gitlab.example.com",
+		Repos: []protocol.TaskSpecRepo{
+			{Path: "acme/web", Role: "frontend", Branch: "ex/fix", BaseBranch: "main"},
+			{Path: "acme/api", Role: "backend", Branch: "ex/fix"},
+		}}
 	e.execute(assignment(func(a *protocol.Assignment) { a.Mode = "task"; a.Task = task }))
 
+	// The runner only makes the project folder; the agent sets up the repos.
+	if st, err := os.Stat(project); err != nil || !st.IsDir() {
+		t.Fatalf("project folder: %v %v", st, err)
+	}
+	if entries, _ := os.ReadDir(project); len(entries) != 0 {
+		t.Errorf("the runner put %d entries in the project folder", len(entries))
+	}
 	opts := h.got()[0].opts
 	env := opts.MCPServer.Env
-	if opts.Cwd != project || env["EX_TASK_ID"] != "t1" || env["EX_TASK_DIR"] != project || env["EX_TASK_PROJECT"] != "cliffhub" || env["EX_WORKSPACE_ROOT"] != e.workspaceRoot {
+	if opts.Cwd != project || env["EX_TASK_ID"] != "t1" || env["EX_TASK_DIR"] != project || env["EX_TASK_PROJECT"] != "cliffhub" || env["EX_WORKSPACE_ROOT"] != e.workspaceRoot || env["EX_GIT_HOSTS"] != "gitlab.example.com" {
 		t.Errorf("task opts = %+v env=%v", opts, env)
 	}
-	if !strings.Contains(env["EX_TASK_REPOS"], `"path":"acme/web"`) || strings.Contains(env["EX_TASK_REPOS"], "acme/api") {
-		t.Errorf("EX_TASK_REPOS = %s", env["EX_TASK_REPOS"])
+	var repos []taskRepo
+	if err := json.Unmarshal([]byte(env["EX_TASK_REPOS"]), &repos); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(opts.PromptOverride, "[coding task] You are working on bug \"Fix login\" for CliffHub on behalf of Alice.") {
-		t.Errorf("prompt = %s", opts.PromptOverride)
+	wantRepos := []taskRepo{
+		{Path: "acme/web", Role: "frontend", Dir: workspace.RepoDir(e.workspaceRoot, "cliffhub", "acme/web"), Branch: "ex/fix", Base: "main"},
+		{Path: "acme/api", Role: "backend", Dir: workspace.RepoDir(e.workspaceRoot, "cliffhub", "acme/api"), Branch: "ex/fix"},
 	}
-	rep := f.callsTo("/api/v1/agent/run/coding-task/report")
-	if len(rep) != 1 || rep[0].body["state"] != "workspace_ready" || rep[0].body["note"] != "📦 Workspace ready" || rep[0].auth != "Bearer run-tok" {
+	if !reflect.DeepEqual(repos, wantRepos) {
+		t.Errorf("EX_TASK_REPOS = %+v, want %+v", repos, wantRepos)
+	}
+	for _, want := range []string{
+		"[coding task] You are working on bug \"Fix login\" for CliffHub on behalf of Alice.",
+		"- Project folder: " + project + " — your working directory",
+		"- acme/web (frontend): " + wantRepos[0].Dir + ", cloned from https://gitlab.example.com/acme/web.git — branch ex/fix (base origin/main).",
+		"- acme/api (backend): " + wantRepos[1].Dir + ", cloned from https://gitlab.example.com/acme/api.git — branch ex/fix (base the repo's default branch).",
+	} {
+		if !strings.Contains(opts.PromptOverride, want) {
+			t.Errorf("prompt lacks %q:\n%s", want, opts.PromptOverride)
+		}
+	}
+	// git signs in through glab for the task's GitLab: the env reaches the
+	// harness and every command it runs.
+	if want := workspace.GlabGitEnv([]string{"gitlab.example.com"}); want == nil || !reflect.DeepEqual(opts.Env, want) {
+		t.Errorf("env = %v, want %v", opts.Env, want)
+	}
+	if !slices.ContainsFunc(opts.Env, func(kv string) bool { return strings.HasSuffix(kv, "=credential.https://gitlab.example.com.helper") }) {
+		t.Errorf("no helper for the task host in %v", opts.Env)
+	}
+	// Nothing is announced: the agent reports workspace_ready itself.
+	if rep := f.callsTo("/api/v1/agent/run/coding-task/report"); len(rep) != 0 {
 		t.Errorf("report = %+v", rep)
 	}
 
-	// Preparation failure: announced in the thread and failed.
-	f2 := newFakeServer(t)
-	e2 := newExec(t, f2, &fakeHarness{})
-	e2.prepareWorkspace = func(context.Context, *protocol.TaskSpec, *workspace.GitCred, protocol.Logger, string) (workspace.PrepareResult, error) {
-		return workspace.PrepareResult{}, errors.New("git not found")
+	// This machine's GITLAB_HOST wins: the agent clones from it, and git
+	// signs in there and, as a fallback, on ex's host.
+	t.Setenv("GITLAB_HOST", "https://gitlab.sandbox.example/")
+	fs := newFakeServer(t)
+	hs := &fakeHarness{script: []func(harness.EventSink, *fakeRun, harness.RunOptions){succeed("done")}}
+	newExec(t, fs, hs).execute(assignment(func(a *protocol.Assignment) { a.Mode = "task"; a.Task = task }))
+	sopts := hs.got()[0].opts
+	if !strings.Contains(sopts.PromptOverride, "cloned from https://gitlab.sandbox.example/acme/web.git") || strings.Contains(sopts.PromptOverride, "gitlab.example.com") {
+		t.Errorf("prompt = %s", sopts.PromptOverride)
 	}
+	if want := workspace.GlabGitEnv([]string{"gitlab.sandbox.example", "gitlab.example.com"}); len(want) != 5 || !reflect.DeepEqual(sopts.Env, want) {
+		t.Errorf("env = %v, want %v", sopts.Env, want)
+	}
+	// The task policy learns both hosts: git clone may reach only these.
+	if got := sopts.MCPServer.Env["EX_GIT_HOSTS"]; got != "gitlab.sandbox.example,gitlab.example.com" {
+		t.Errorf("EX_GIT_HOSTS = %q", got)
+	}
+
+	// The project folder can't be made: announced in the thread and failed,
+	// the harness never starts.
+	f2 := newFakeServer(t)
+	h2 := &fakeHarness{}
+	e2 := newExec(t, f2, h2)
+	blocker := filepath.Join(t.TempDir(), "a-file")
+	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e2.workspaceRoot = blocker
 	e2.execute(assignment(func(a *protocol.Assignment) { a.Mode = "task"; a.Task = task }))
-	if r := f2.callsTo("/api/v1/agent/run/coding-task/report"); len(r) != 1 || r[0].body["state"] != "setup_failed" {
+	r := f2.callsTo("/api/v1/agent/run/coding-task/report")
+	if len(r) != 1 || r[0].body["state"] != "setup_failed" || !strings.HasPrefix(r[0].body["note"].(string), "⚠️ Couldn't make the task folder: ") || r[0].auth != "Bearer run-tok" {
 		t.Errorf("setup_failed report = %+v", r)
 	}
-	if c := f2.callsTo("/api/v1/agent/runner/runs/run1/fail"); len(c) != 1 || c[0].body["reason"] != "workspace_failed: git not found" {
+	if c := f2.callsTo("/api/v1/agent/runner/runs/run1/fail"); len(c) != 1 || !strings.HasPrefix(c[0].body["reason"].(string), "workspace_failed: ") || !strings.Contains(c[0].body["reason"].(string), "a-file") {
 		t.Errorf("fail = %+v", c)
+	}
+	if len(h2.got()) != 0 {
+		t.Error("the harness started without a task folder")
 	}
 
 	// An unreachable server only logs the report failure.
@@ -478,7 +547,7 @@ func TestCompleteReportFailureIsLogged(t *testing.T) {
 func TestExecutorDefaultsToTheRealHarnesses(t *testing.T) {
 	e := &executor{}
 	e.withDefaults()
-	if e.runClaude == nil || e.runCodex == nil || e.fetchConnectors == nil || e.prepareWorkspace == nil {
+	if e.runClaude == nil || e.runCodex == nil || e.fetchConnectors == nil {
 		t.Error("withDefaults left a seam empty")
 	}
 	customizeExecutor(e) // the production hook is a no-op
@@ -488,10 +557,9 @@ func TestCodexRunCarriesAutoAllowAndEmptyRepos(t *testing.T) {
 	f := newFakeServer(t)
 	h := &fakeHarness{script: []func(harness.EventSink, *fakeRun, harness.RunOptions){succeed("ok")}}
 	e := newExec(t, f, h)
-	e.prepareWorkspace = func(context.Context, *protocol.TaskSpec, *workspace.GitCred, protocol.Logger, string) (workspace.PrepareResult, error) {
-		return workspace.PrepareResult{ProjectDir: e.workspaceRoot, Repos: []workspace.PreparedRepo{{Path: "acme/api", Error: "clone failed"}}}, nil
-	}
 	task := &protocol.TaskSpec{ID: "t1", ProjectKey: "cliffhub", ProjectName: "CliffHub", Title: "Fix", Kind: "bug", State: "created"}
+	t.Setenv("GITLAB_HOST", "")
+	t.Setenv("PATH", t.TempDir()) // no glab: no configured host either
 	e.execute(assignment(func(a *protocol.Assignment) {
 		a.Harness, a.AutoAllow, a.Mode, a.Task = "codex", []string{"read", "web"}, "task", task
 	}))
@@ -500,8 +568,12 @@ func TestCodexRunCarriesAutoAllowAndEmptyRepos(t *testing.T) {
 		t.Fatalf("starts = %+v", got)
 	}
 	env := got[0].opts.MCPServer.Env
-	if env["EX_AUTO_ALLOW"] != "read,web" || env["EX_TASK_REPOS"] != "[]" {
+	if env["EX_AUTO_ALLOW"] != "read,web" || env["EX_TASK_REPOS"] != "[]" || env["EX_GIT_HOSTS"] != "" {
 		t.Errorf("env = %v", env)
+	}
+	// No GitLab host anywhere: no git sign-in env.
+	if got[0].opts.Env != nil {
+		t.Errorf("git env = %v", got[0].opts.Env)
 	}
 }
 

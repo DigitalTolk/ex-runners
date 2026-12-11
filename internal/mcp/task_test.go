@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -42,6 +43,7 @@ func TestTaskOnlyToolsOutsideTasks(t *testing.T) {
 	for tool, want := range map[string]string{
 		"publish_test_plan":         "publish_test_plan only works inside a coding task run",
 		"request_mr":                "request_mr only works inside a coding task run",
+		"record_mrs":                "record_mrs only works inside a coding task run",
 		"task_state":                "task_state only works inside a coding task run",
 		"register_project_commands": "register_project_commands only works inside a coding task run",
 	} {
@@ -143,120 +145,257 @@ func TestRegisterProjectCommands(t *testing.T) {
 	}
 }
 
-func stubGit(t *testing.T, changed map[string]bool, pushErr, mrErr map[string]error, existed bool) {
-	origC, origP, origM, origS := branchHasChanges, pushBranch, createMergeRequest, stopDevServer
-	t.Cleanup(func() { branchHasChanges, pushBranch, createMergeRequest, stopDevServer = origC, origP, origM, origS })
-	branchHasChanges = func(_ context.Context, dir, _ string, _ *workspace.GitCred) (bool, error) {
-		if dir == "/w/broken" {
-			return false, errors.New("not a git repo")
-		}
-		return changed[dir], nil
-	}
-	pushBranch = func(_ context.Context, dir, _, _ string, _ workspace.GitCred, _ protocol.Logger) (string, error) {
-		return "", pushErr[dir]
-	}
-	createMergeRequest = func(_ context.Context, in workspace.MergeRequestInput) (workspace.MergeRequestResult, error) {
-		if err := mrErr[in.ProjectPath]; err != nil {
-			return workspace.MergeRequestResult{}, err
-		}
-		return workspace.MergeRequestResult{URL: "https://gitlab/" + in.ProjectPath + "/-/merge_requests/1", Existed: existed}, nil
-	}
-	stopDevServer = func(string, protocol.Logger, string) {}
+func stubStopDevServer(t *testing.T) *[]string {
+	t.Helper()
+	orig := stopDevServer
+	t.Cleanup(func() { stopDevServer = orig })
+	var stopped []string
+	stopDevServer = func(pidDir string, _ protocol.Logger, name string) { stopped = append(stopped, pidDir+"|"+name) }
+	return &stopped
 }
 
-func withGitlab(e *Env) {
-	e.Connectors["gitlab"] = connectorCred{Slug: "gitlab", Title: "GitLab", BaseURL: "https://gitlab.example/api/v4", Token: "glpat"}
-}
+const signedOffHead = "Signed off: you may push now. For each repo below that has commits beyond its base (skip the others), in its folder:\n" +
+	"1. git push -u origin <branch> (never --force).\n" +
+	"2. Open its merge request with the glab command given for it, passing its title and description (quoted for the shell); " +
+	"if glab says one is already open, glab mr view <branch> gives its link.\n" +
+	"3. record_mrs with every link, then post a one-line wrap-up (what changed, the links) and end your turn.\n" +
+	"If a push or glab fails, say why in the thread instead of retrying blindly.\n"
 
-func TestRequestMR(t *testing.T) {
-	stubGit(t, map[string]bool{"/w/web": true, "/w/api": false}, nil, nil, false)
+func TestRequestMRSignsOffAndSaysHowToShip(t *testing.T) {
+	stopped := stubStopDevServer(t)
+	apiNoBase := apiRepo
+	apiNoBase.Base = ""
 	b := newBackend(t)
-	b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"approved","mrTitle":"Fix login","mrFooter":"— Ex task t1","labels":["ex:dev","bug"]}`})
-	s := testServer(t, b, func(e *Env) { taskEnv(t, t.TempDir(), webRepo, apiRepo)(e); withGitlab(e) })
-	text, isErr := do(s, "request_mr", map[string]any{"repo_notes": []any{map[string]any{"repo": "api", "note": " "}, map[string]any{"repo": "shop-frontend", "note": "- fixed the form"}, "junk"}})
-	if isErr || !strings.HasPrefix(text, "merge request created: acme/web/shop-frontend: https://gitlab/acme/web/shop-frontend/-/merge_requests/1") {
-		t.Errorf("request_mr = %q", text)
+	b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"approved","mrTitle":"Fix login","mrFooter":"Ex task t1","labels":["ex:dev","bug",7]}`})
+	// No GitLab connector: the push and the merge request use the
+	// requester's own git and glab sign-in.
+	s := testServer(t, b, taskEnv(t, t.TempDir(), webRepo, apiNoBase))
+	if s.pushBranches() != nil {
+		t.Fatal("push allowed before sign-off")
 	}
-	rep := b.to("POST /api/v1/agent/run/coding-task/report")[0].body
-	if rep["state"] != "mr_created" || !strings.HasPrefix(rep["note"].(string), "🔀 Merge request created: shop-frontend → https://gitlab/") {
-		t.Errorf("report = %v", rep)
+	text, isErr := do(s, "request_mr", map[string]any{
+		"repo_notes": []any{map[string]any{"repo": "api", "note": " "}, map[string]any{"repo": "shop-frontend", "note": " - fixed the form "}, "junk"},
+		"summary":    " all changes ",
+	})
+	want := signedOffHead +
+		"\n## acme/web/shop-frontend\n- folder: /w/web\n- branch: ex/fix → main\n" +
+		"- glab: glab mr create --source-branch ex/fix --target-branch main --title <title> --description <description> --label ex:dev,bug --remove-source-branch --yes\n" +
+		"- title: Fix login\n- description:\n- fixed the form\n\n---\nEx task t1\n" +
+		// A blank note falls back to the summary. No base: glab picks the
+		// default branch, so there is no --target-branch.
+		"\n## acme/api\n- folder: /w/api\n- branch: ex/fix → the repo's default branch\n" +
+		"- glab: glab mr create --source-branch ex/fix --title <title> --description <description> --label ex:dev,bug --remove-source-branch --yes\n" +
+		"- title: Fix login\n- description:\nall changes\n\n---\nEx task t1\n"
+	if isErr || text != want {
+		t.Errorf("request_mr = %v\n%s\nwant\n%s", isErr, text, want)
+	}
+	if got := s.pushBranches(); !reflect.DeepEqual(got, []string{"ex/fix", "ex/fix"}) {
+		t.Errorf("pushBranches = %v", got)
+	}
+	// Signing off records nothing yet and leaves the dev servers running.
+	if len(b.to("POST /api/v1/agent/run/coding-task/report")) != 0 || len(*stopped) != 0 {
+		t.Errorf("report = %v stopped = %v", b.to("POST /api/v1/agent/run/coding-task/report"), *stopped)
+	}
+	if body := b.to("POST /api/v1/agent/run/coding-task/request-mr")[0].body; len(body) != 0 {
+		t.Errorf("request-mr body = %v", body)
+	}
+}
+
+func TestRequestMRGates(t *testing.T) {
+	// The server raised the card: approved there, the second call carries
+	// its id. No title: the branch; no labels: ex:dev; the server's fallback
+	// body without a footer.
+	b := newBackend(t)
+	b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"ask","approvalID":"g1"}`}, answer{200, `{"status":"approved","mrBodyFallback":"fallback"}`})
+	b.on("GET /api/v1/agent/run/approvals/g1", answer{200, `{"state":"approved"}`})
+	s := testServer(t, b, taskEnv(t, t.TempDir(), webRepo))
+	want := signedOffHead + "\n## acme/web/shop-frontend\n- folder: /w/web\n- branch: ex/fix → main\n" +
+		"- glab: glab mr create --source-branch ex/fix --target-branch main --title <title> --description <description> --label ex:dev --remove-source-branch --yes\n" +
+		"- title: ex/fix\n- description:\nfallback\n"
+	if text, isErr := do(s, "request_mr", nil); isErr || text != want {
+		t.Errorf("gated request_mr = %v\n%s\nwant\n%s", isErr, text, want)
+	}
+	if calls := b.to("POST /api/v1/agent/run/coding-task/request-mr"); len(calls) != 2 || calls[1].body["approvalID"] != "g1" {
+		t.Errorf("request-mr calls = %+v", calls)
+	}
+	if !reflect.DeepEqual(s.pushBranches(), []string{"ex/fix"}) {
+		t.Errorf("pushBranches = %v", s.pushBranches())
 	}
 
-	// The sign-off gate: server-raised card, approved → second call approves.
-	stubGit(t, map[string]bool{"/w/web": true, "/w/api": true}, nil, map[string]error{"acme/api": errors.New("403 forbidden")}, true)
+	// Our own card (no id from the server), approved; the server's legacy
+	// description; empty labels stay empty.
 	b2 := newBackend(t)
-	b2.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"ask","approvalID":"g1"}`}, answer{200, `{"status":"approved","mrBodyFallback":"fallback"}`})
-	b2.on("GET /api/v1/agent/run/approvals/g1", answer{200, `{"state":"approved"}`})
-	s2 := testServer(t, b2, func(e *Env) { taskEnv(t, t.TempDir(), webRepo, apiRepo)(e); withGitlab(e) })
-	text, isErr = do(s2, "request_mr", map[string]any{"summary": " - all changes "})
-	if isErr || !strings.HasPrefix(text, "merge request found: ") || !strings.Contains(text, "FAILED for acme/api: 403 forbidden") {
-		t.Errorf("gated request_mr = %q", text)
+	b2.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"ask","summary":"MR?"}`}, answer{200, `{"status":"approved","mrDescription":"desc","labels":[]}`})
+	approvalFlow(b2, answer{200, `{"state":"approved"}`})
+	s2 := testServer(t, b2, taskEnv(t, t.TempDir(), webRepo))
+	if text, isErr := do(s2, "request_mr", nil); isErr || !strings.Contains(text, "- description:\ndesc\n") ||
+		!strings.Contains(text, "- glab: glab mr create --source-branch ex/fix --target-branch main --title <title> --description <description> --remove-source-branch --yes\n") {
+		t.Errorf("own card request_mr = %v %s", isErr, text)
 	}
-	if note := b2.to("POST /api/v1/agent/run/coding-task/report")[0].body["note"].(string); !strings.Contains(note, "already open") || !strings.Contains(note, "⚠️ failed for api") {
-		t.Errorf("note = %s", note)
+	if card := b2.to("POST /api/v1/agent/run/approvals"); len(card) != 1 || card[0].body["summary"] != "MR?" || card[0].body["risk"] != "high" {
+		t.Errorf("card = %+v", card)
+	}
+	// Nothing at all for the body: an empty description.
+	b3 := newBackend(t)
+	b3.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"approved"}`})
+	if text, _ := do(testServer(t, b3, taskEnv(t, t.TempDir(), webRepo)), "request_mr", nil); !strings.HasSuffix(text, "- description:\n\n") {
+		t.Errorf("empty body = %q", text)
+	}
+	// The default card summary when the server gives none.
+	b4 := newBackend(t)
+	b4.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"ask"}`}, answer{200, `{"status":"approved"}`})
+	approvalFlow(b4, answer{200, `{"state":"approved"}`})
+	do(testServer(t, b4, taskEnv(t, t.TempDir(), webRepo)), "request_mr", nil)
+	if card := b4.to("POST /api/v1/agent/run/approvals"); len(card) != 1 || card[0].body["summary"] != "Create the merge request(s) for this task" {
+		t.Errorf("default card = %+v", card)
 	}
 
+	// Every refusal leaves the run unable to push.
 	cases := []struct {
-		name    string
-		setup   func(b *backend)
-		env     func(e *Env)
-		args    map[string]any
-		want    string
-		wantErr bool
+		name  string
+		setup func(b *backend)
+		repos []taskRepoEnv
+		want  string
 	}{
 		{"first call refused", func(b *backend) {
 			b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{409, `{"message":"not tested"}`})
-		}, nil, nil, "blocked: not tested", true},
-		{"our own card denied with a note", func(b *backend) {
+		}, nil, "blocked: not tested"},
+		{"own card denied with a note", func(b *backend) {
 			b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"ask","summary":"MR?"}`})
 			approvalFlow(b, answer{200, `{"state":"denied","note":"fix the copy first"}`})
-		}, nil, nil, "the requester did not sign off — they say: fix the copy first — do NOT push", true},
+		}, nil, "the requester did not sign off — they say: fix the copy first — do NOT push; act on their feedback in the thread [retryable=false]"},
+		{"server card denied", func(b *backend) {
+			b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"ask","approvalID":"g1"}`})
+			b.on("GET /api/v1/agent/run/approvals/g1", answer{200, `{"state":"denied"}`})
+		}, nil, "the requester did not sign off — do NOT push"},
 		{"gate error", func(b *backend) {
 			b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"ask","approvalID":"g1"}`})
 			b.on("GET /api/v1/agent/run/approvals/g1", answer{500, `{}`})
-		}, nil, nil, "failed", true},
+		}, nil, "failed"},
 		{"second call refused", func(b *backend) {
 			b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"ask","approvalID":"g1"}`}, answer{500, `{}`})
 			b.on("GET /api/v1/agent/run/approvals/g1", answer{200, `{"state":"approved"}`})
-		}, nil, nil, "failed", true},
+		}, nil, "failed"},
 		{"not approved", func(b *backend) {
 			b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"waiting","message":"requester has not tested"}`})
-		}, nil, nil, "requester has not tested [retryable=false]", true},
-		{"no gitlab connector", func(b *backend) {
+		}, nil, "requester has not tested [retryable=false]"},
+		{"no status", func(b *backend) {
+			b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{}`})
+		}, nil, " [retryable=false]"},
+		{"no repos", func(b *backend) {
 			b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"approved"}`})
-		}, func(e *Env) {}, nil, "no GitLab connector is attached to this run", true},
-		{"no checkouts", func(b *backend) {
-			b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"approved"}`})
-		}, func(e *Env) { withGitlab(e); e.TaskRepos = nil }, nil, "no repo checkouts are known for this run", true},
+		}, []taskRepoEnv{}, "no repos are known for this run — report the workspace state first and retry"},
 	}
 	for _, c := range cases {
-		stubGit(t, map[string]bool{"/w/web": true}, nil, nil, false)
 		bx := newBackend(t)
 		c.setup(bx)
-		env := c.env
-		if env == nil {
-			env = withGitlab
+		repos := c.repos
+		if repos == nil {
+			repos = []taskRepoEnv{webRepo, apiRepo}
 		}
-		sx := testServer(t, bx, func(e *Env) { taskEnv(t, t.TempDir(), webRepo, apiRepo)(e); env(e) })
-		text, isErr := do(sx, "request_mr", c.args)
-		if isErr != c.wantErr || !strings.Contains(text, c.want) {
+		sx := testServer(t, bx, taskEnv(t, t.TempDir(), repos...))
+		text, isErr := do(sx, "request_mr", nil)
+		if !isErr || !strings.Contains(text, c.want) {
 			t.Errorf("%s: %q err=%v", c.name, text, isErr)
 		}
+		if sx.pushBranches() != nil {
+			t.Errorf("%s: push allowed without a sign-off", c.name)
+		}
+	}
+}
+
+func TestRecordMRs(t *testing.T) {
+	stopped := stubStopDevServer(t)
+	b := newBackend(t)
+	priv := t.TempDir()
+	s := testServer(t, b, func(e *Env) { taskEnv(t, t.TempDir(), webRepo, apiRepo)(e); e.PrivateDir = priv })
+	web := "https://gitlab.example.com/acme/web/shop-frontend/-/merge_requests/12"
+	api := "https://gitlab.example.com/acme/api/-/merge_requests/3/"
+	for _, c := range []struct {
+		args map[string]any
+		want string
+	}{
+		{nil, "record_mrs needs mrs: one {repo, url} per merge request you opened"},
+		{map[string]any{"mrs": []any{}}, "record_mrs needs mrs"},
+		{map[string]any{"mrs": "nope"}, "record_mrs needs mrs"},
+		{map[string]any{"mrs": []any{map[string]any{"repo": "nope", "url": web}}}, `"nope" is not one of this task's repos`},
+		{map[string]any{"mrs": []any{"junk"}}, `"" is not one of this task's repos`},
+		{map[string]any{"mrs": []any{map[string]any{"repo": "api", "url": "https://gitlab.example.com/acme/api/-/issues/3"}}}, `"https://gitlab.example.com/acme/api/-/issues/3" is not a GitLab merge request link (…/-/merge_requests/<n>)`},
+		{map[string]any{"mrs": []any{map[string]any{"repo": "api", "url": "http://gitlab.example.com/acme/api/-/merge_requests/3"}}}, "is not a GitLab merge request link"},
+		{map[string]any{"mrs": []any{map[string]any{"repo": "api", "url": "https://gitlab.example.com/acme/api/-/merge_requests/3x"}}}, "is not a GitLab merge request link"},
+		{map[string]any{"mrs": []any{map[string]any{"repo": "api", "url": "https://gitlab.example.com/a b/-/merge_requests/3"}}}, "is not a GitLab merge request link"},
+		{map[string]any{"mrs": []any{map[string]any{"repo": "api"}}}, `"" is not a GitLab merge request link`},
+		// One bad entry refuses the whole call.
+		{map[string]any{"mrs": []any{map[string]any{"repo": "shop-frontend", "url": web}, map[string]any{"repo": "api", "url": "https://evil.example/x"}}}, "is not a GitLab merge request link"},
+	} {
+		expect(t, s, "record_mrs", c.args, true, c.want)
+	}
+	if len(b.calls) != 0 || len(*stopped) != 0 {
+		t.Fatalf("a refused call reached the server (%d) or stopped the dev server (%v)", len(b.calls), *stopped)
 	}
 
-	// Nothing to push, a push failure, a broken checkout; and a failed report.
-	broken := taskRepoEnv{Path: "acme/broken", Dir: "/w/broken", Branch: "b", Base: "main"}
-	stubGit(t, map[string]bool{"/w/web": true}, map[string]error{"/w/web": errors.New("rejected")}, nil, false)
-	b3 := newBackend(t)
-	b3.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"approved","mrDescription":"desc"}`})
-	s3 := testServer(t, b3, func(e *Env) { taskEnv(t, t.TempDir(), webRepo, apiRepo, broken)(e); withGitlab(e) })
-	expect(t, s3, "request_mr", nil, true, "push/MR failed: shop-frontend: rejected; broken: not a git repo — fix the cause")
-	stubGit(t, map[string]bool{}, nil, nil, false)
-	clean := testServer(t, b3, func(e *Env) { taskEnv(t, t.TempDir(), webRepo, apiRepo)(e); withGitlab(e) })
-	expect(t, clean, "request_mr", nil, true, "no repo has commits beyond its base — commit your work first")
-	stubGit(t, map[string]bool{"/w/web": true}, nil, nil, false)
-	b3.on("POST /api/v1/agent/run/coding-task/report", answer{500, `{}`})
-	expect(t, s3, "request_mr", nil, false, "but recording them failed: failed")
+	want := "recorded: acme/web/shop-frontend: " + web + "; acme/api: " + api + " — the task is now mr_created and the thread has the links. Post a one-line wrap-up and end your turn."
+	expect(t, s, "record_mrs", map[string]any{"mrs": []any{
+		map[string]any{"repo": "shop-frontend", "url": "  " + web + " "},
+		map[string]any{"repo": "acme/api", "url": api},
+	}}, false, want)
+	rep := b.to("POST /api/v1/agent/run/coding-task/report")
+	wantBody := map[string]any{
+		"state": "mr_created",
+		"note":  "🔀 Merge requests: shop-frontend → " + web + " · api → " + api,
+		"repos": []any{
+			map[string]any{"path": "acme/web/shop-frontend", "mr_url": web, "changed": true},
+			map[string]any{"path": "acme/api", "mr_url": api, "changed": true},
+		},
+	}
+	if len(rep) != 1 || !reflect.DeepEqual(rep[0].body, wantBody) || rep[0].auth != "Bearer run-tok" {
+		t.Errorf("report = %+v", rep)
+	}
+	if !reflect.DeepEqual(*stopped, []string{priv + "|"}) {
+		t.Errorf("stopped = %v", *stopped)
+	}
+
+	// One merge request: singular note.
+	expect(t, s, "record_mrs", map[string]any{"mrs": []any{map[string]any{"repo": "api", "url": api}}}, false, "recorded: acme/api: "+api)
+	if rep := b.to("POST /api/v1/agent/run/coding-task/report"); rep[1].body["note"] != "🔀 Merge request: api → "+api {
+		t.Errorf("note = %v", rep[1].body["note"])
+	}
+
+	// The server refuses the record: the agent posts the links itself, and
+	// the dev servers keep running.
+	b.on("POST /api/v1/agent/run/coding-task/report", answer{500, `{}`})
+	expect(t, s, "record_mrs", map[string]any{"mrs": []any{map[string]any{"repo": "api", "url": api}}}, true, "recording the merge request(s) didn't go through, so post the links in the thread yourself. Server said: failed: HTTP 500 [retryable=true]")
+	if len(*stopped) != 2 {
+		t.Errorf("stopped = %v", *stopped)
+	}
+}
+
+// TestSignOffLetsTheTaskPush: the task policy behind approval_prompt asks
+// before a push until request_mr is signed off, then lets the task branch go.
+func TestSignOffLetsTheTaskPush(t *testing.T) {
+	b := newBackend(t)
+	dir := t.TempDir()
+	s := testServer(t, b, func(e *Env) { taskEnv(t, t.TempDir(), webRepo)(e); e.TaskDir = dir })
+	push := map[string]any{"tool_name": "Bash", "input": map[string]any{"command": "git push -u origin ex/fix"}}
+	mr := map[string]any{"tool_name": "Bash", "input": map[string]any{"command": "glab mr create --source-branch ex/fix --target-branch main --title 'Fix login' --description 'x' --yes"}}
+	approvalFlow(b, answer{200, `{"state":"denied"}`})
+	expect(t, s, "approval_prompt", push, false, `"behavior":"deny"`)
+	expect(t, s, "approval_prompt", mr, false, `"behavior":"deny"`)
+	cards := b.to("POST /api/v1/agent/run/approvals")
+	if len(cards) != 2 || !strings.HasSuffix(cards[0].body["summary"].(string), " — asked because: git push waits for the requester's sign-off (request_mr)") ||
+		!strings.HasSuffix(cards[1].body["summary"].(string), " — asked because: forge CLI (merge request commands run after the requester's sign-off)") {
+		t.Fatalf("cards = %+v", cards)
+	}
+
+	b.on("POST /api/v1/agent/run/coding-task/request-mr", answer{200, `{"status":"approved"}`})
+	expect(t, s, "request_mr", nil, false, "Signed off: you may push now.")
+	expect(t, s, "approval_prompt", push, false, `{"behavior":"allow"}`)
+	expect(t, s, "approval_prompt", mr, false, `{"behavior":"allow"}`)
+	if n := len(b.to("POST /api/v1/agent/run/approvals")); n != 2 {
+		t.Errorf("a signed-off push raised a card (%d cards)", n)
+	}
+	// Another branch still asks.
+	expect(t, s, "approval_prompt", map[string]any{"tool_name": "Bash", "input": map[string]any{"command": "git push -u origin main"}}, false, `"behavior":"deny"`)
 }
 
 func TestPublishTestPlanGatesDevCommands(t *testing.T) {
@@ -300,4 +439,46 @@ func TestPublishTestPlanGatesDevCommands(t *testing.T) {
 	if s.privateDir() != priv || testServer(t, b, nil).privateDir() == "" {
 		t.Error("privateDir fallback")
 	}
+}
+
+// TestCloneOnlyFromTheTeamsGitLab: the hosts the runner resolved
+// (EX_GIT_HOSTS) reach the task policy behind approval_prompt and behind
+// publish_test_plan's dev commands.
+func TestCloneOnlyFromTheTeamsGitLab(t *testing.T) {
+	origStart := startDevServer
+	t.Cleanup(func() { startDevServer = origStart })
+	startDevServer = func(context.Context, string, string, string, string, string, protocol.Logger, string) (workspace.DevServerHandle, error) {
+		return workspace.DevServerHandle{PID: 1, LogFile: "/tmp/l"}, nil
+	}
+	b := newBackend(t)
+	dir := t.TempDir()
+	s := testServer(t, b, func(e *Env) {
+		taskEnv(t, t.TempDir(), webRepo)(e)
+		e.TaskDir = dir
+		e.GitHosts = []string{"gitlab.sandbox.example", "gitlab.example.com"}
+	})
+	clone := func(url string) map[string]any {
+		return map[string]any{"tool_name": "Bash", "input": map[string]any{"command": "git clone " + url + " web"}}
+	}
+	expect(t, s, "approval_prompt", clone("https://gitlab.example.com/acme/web.git"), false, `{"behavior":"allow"}`)
+	expect(t, s, "approval_prompt", clone("git@gitlab.sandbox.example:acme/web.git"), false, `{"behavior":"allow"}`)
+	if len(b.calls) != 0 {
+		t.Fatalf("a team clone raised a card: %+v", b.calls)
+	}
+	approvalFlow(b, answer{200, `{"state":"denied"}`})
+	expect(t, s, "approval_prompt", clone("https://evil.example/acme/web.git"), false, `"behavior":"deny"`)
+	if cards := b.to("POST /api/v1/agent/run/approvals"); len(cards) != 1 || !strings.HasSuffix(cards[0].body["summary"].(string), " — asked because: git clone from a host that isn't the team's GitLab") {
+		t.Errorf("cards = %+v", cards)
+	}
+	// A dev command is judged with the same hosts.
+	expect(t, s, "publish_test_plan", map[string]any{"servers": []any{map[string]any{"cmd": "git clone https://gitlab.example.com/acme/web.git web"}}}, false, "running")
+	expect(t, s, "publish_test_plan", map[string]any{"servers": []any{map[string]any{"cmd": "git clone https://evil.example/x.git x"}}}, true, "did not approve")
+	if cards := b.to("POST /api/v1/agent/run/approvals"); len(cards) != 2 || !strings.HasSuffix(cards[1].body["summary"].(string), "asked because: git clone from a host that isn't the team's GitLab") {
+		t.Errorf("dev command cards = %+v", cards)
+	}
+	// No hosts known: every clone asks.
+	b2 := newBackend(t)
+	approvalFlow(b2, answer{200, `{"state":"denied"}`})
+	none := testServer(t, b2, func(e *Env) { taskEnv(t, t.TempDir(), webRepo)(e); e.TaskDir = dir })
+	expect(t, none, "approval_prompt", clone("https://gitlab.example.com/acme/web.git"), false, `"behavior":"deny"`)
 }

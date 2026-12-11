@@ -57,7 +57,6 @@ type executor struct {
 	// seams
 	runClaude, runCodex func(a protocol.Assignment, opts harness.RunOptions, sink harness.EventSink) harness.Running
 	fetchConnectors     func(ctx context.Context, baseURL, runToken string) ([]connectors.Connector, error)
-	prepareWorkspace    func(ctx context.Context, task *protocol.TaskSpec, cred *workspace.GitCred, log protocol.Logger, root string) (workspace.PrepareResult, error)
 }
 
 func (e *executor) withDefaults() {
@@ -69,9 +68,6 @@ func (e *executor) withDefaults() {
 	}
 	if e.fetchConnectors == nil {
 		e.fetchConnectors = connectors.FetchRunConnectors
-	}
-	if e.prepareWorkspace == nil {
-		e.prepareWorkspace = workspace.Prepare
 	}
 }
 
@@ -272,17 +268,6 @@ func (s sink) ToolResult(name, detail string) {
 	s.p.push("tool_result", map[string]any{"name": name, "detail": textutil.Head(detail, 1500)})
 }
 
-// gitlabCred picks the gitlab connector out of the run's connector rows —
-// the clone/push credential and the MR API token, never written to disk.
-func gitlabCred(rows []connectors.Connector) *workspace.GitCred {
-	for _, r := range rows {
-		if r.Slug == "gitlab" {
-			return &workspace.GitCred{Host: workspace.GitHostFromBaseURL(r.BaseURL), Token: r.Token}
-		}
-	}
-	return nil
-}
-
 var harnessExit = regexp.MustCompile(`^harness_exit_`)
 
 // infraFailure: failures worth one retry — the CLI never started or died
@@ -417,10 +402,10 @@ func (e *executor) execute(a protocol.Assignment) {
 	}
 
 	// Connectors: only when the invoking message explicitly picked services
-	// with /slug tokens (the server adds gitlab to coding-task runs). A
-	// fetch failure downgrades to "no connectors" rather than failing the run.
+	// with /slug tokens. A fetch failure downgrades to "no connectors" rather
+	// than failing the run. Git never uses one: the workspace signs in with
+	// the GitLab CLI on this machine.
 	setup := connectors.EmptySetup
-	var gitCred *workspace.GitCred
 	if len(a.ConnectorSlugs) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		rows, err := e.fetchConnectors(ctx, e.baseURL, a.MCPToken)
@@ -429,51 +414,39 @@ func (e *executor) execute(a protocol.Assignment) {
 			e.log("connector sync failed; continuing without", map[string]any{"runID": a.RunID, "error": err.Error()})
 		} else {
 			setup = connectors.Sync(filepath.Join(workDir, "connectors"), rows, e.log)
-			gitCred = gitlabCred(rows)
 		}
 	}
 
-	// Coding task: prepare the project checkout BEFORE the harness starts and
-	// narrate it in the task thread. The harness then runs INSIDE the
-	// checkout (cwd) while our per-run files stay in workDir.
+	// Coding task: the runner prepares nothing. The harness runs in the task's
+	// project folder, told which repos and branches to set up there; the
+	// agent clones, fetches, branches, pushes and opens the merge requests
+	// itself with git and glab, while our per-run files stay in workDir.
 	root := e.workspaceRoot
 	if root == "" {
 		root = workspace.Root()
 	}
 	var taskCwd, taskText string
 	var repos []taskRepo
+	var gitEnv, gitHosts []string
 	if a.Task != nil {
-		prep, err := e.prepareWorkspace(context.Background(), a.Task, gitCred, e.log, root)
-		if err != nil {
-			why := err.Error()
-			e.log("workspace preparation failed", map[string]any{"runID": a.RunID, "error": why})
-			e.report(a, map[string]any{"state": "setup_failed", "note": "⚠️ Couldn't prepare the workspace: " + textutil.Head(why, 1500)})
-			e.fail(a.RunID, "workspace_failed: "+textutil.Head(why, 300))
+		taskCwd = workspace.ProjectDir(root, a.Task.ProjectKey)
+		if err := os.MkdirAll(taskCwd, 0o777); err != nil {
+			e.log("task folder failed", map[string]any{"runID": a.RunID, "error": err.Error()})
+			e.report(a, map[string]any{"state": "setup_failed", "note": "⚠️ Couldn't make the task folder: " + textutil.Head(err.Error(), 1500)})
+			e.fail(a.RunID, "workspace_failed: "+textutil.Head(err.Error(), 300))
 			return
 		}
-		taskCwd = prep.ProjectDir
-		reported := []map[string]any{}
-		partial := false
-		for _, r := range prep.Repos {
-			if r.Error != "" {
-				partial = true
-				continue
-			}
-			repos = append(repos, taskRepo{Path: r.Path, Role: r.Role, Dir: r.Dir, Branch: r.Branch, Base: r.BaseBranch})
-			reported = append(reported, map[string]any{"path": r.Path, "branch": r.Branch, "base_branch": r.BaseBranch, "workspace_dir": workspace.ShortenHome(r.Dir)})
+		for _, r := range a.Task.Repos {
+			repos = append(repos, taskRepo{Path: r.Path, Role: r.Role, Dir: workspace.RepoDir(root, a.Task.ProjectKey, r.Path), Branch: r.Branch, Base: r.BaseBranch})
 		}
-		taskText = taskPreamble(a, prep, workspace.LoadRegistry(root))
-		// First run announces the workspace; later runs only re-pin the facts
-		// silently. A partially failed preparation is always announced.
-		first := a.Task.State == "created" || a.Task.State == "setup_failed"
-		state, note := "", ""
-		if first {
-			state = "workspace_ready"
+		// This machine names the GitLab; ex's host is only a fallback.
+		gitHosts = workspace.GitLabHosts(a.Task.GitHost)
+		host := ""
+		if len(gitHosts) > 0 {
+			host = gitHosts[0]
 		}
-		if first || partial {
-			note = prep.Note
-		}
-		e.report(a, map[string]any{"state": state, "note": note, "repos": reported})
+		taskText = taskPreamble(a, taskCwd, host, repos, workspace.LoadRegistry(root))
+		gitEnv = workspace.GlabGitEnv(gitHosts)
 	}
 
 	// Preamble order: the coding-task workspace frame, then the run's mode
@@ -514,6 +487,7 @@ func (e *executor) execute(a protocol.Assignment) {
 		env["EX_TASK_DIR"] = taskCwd
 		env["EX_TASK_PROJECT"] = a.Task.ProjectKey
 		env["EX_TASK_REPOS"] = string(reposJSON)
+		env["EX_GIT_HOSTS"] = strings.Join(gitHosts, ",")
 		env["EX_WORKSPACE_ROOT"] = root
 	}
 	if setup.MCPConnectors != "" {
@@ -531,6 +505,7 @@ func (e *executor) execute(a protocol.Assignment) {
 			WorkDir:    workDir,
 			PrivateDir: privateDir,
 			Cwd:        taskCwd,
+			Env:        gitEnv,
 			Images:     images,
 			MCPServer:  harness.MCPServerCmd{Command: e.mcpEntry.Command, Args: e.mcpEntry.Args, Env: env},
 			OnSessionID: func(id string) {

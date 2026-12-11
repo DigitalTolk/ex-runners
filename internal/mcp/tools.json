@@ -991,7 +991,7 @@
   },
   {
     "name": "request_mr",
-    "description": "Coding task: push the branch and open the GitLab merge request — ONLY after the requester has tested. If they signed off (task card) it proceeds; otherwise it asks them for approval first and waits. Commit everything before calling (a dirty tree is refused). Never run git push or open MRs yourself. Pass repo_notes (or summary): the reviewer-facing MR body — what changed and why. NEVER local setup, localhost URLs, seeded accounts/passwords, debug notes or test-plan steps; Ex appends the task link + signature itself.",
+    "description": "Coding task: the sign-off before anything leaves this machine — call it ONLY after the requester has tested. If they signed off (task card) it answers at once; otherwise it asks them for approval and waits. Once signed off, it tells you how to push each repo's task branch (git push -u origin <branch>) and open its merge request with the GitLab CLI (glab mr create), with the title and description to use; you do both yourself, then record the links with record_mrs. Never push before it says you're signed off. Commit everything before calling. Pass repo_notes (or summary): the reviewer-facing MR body — what changed and why. NEVER local setup, localhost URLs, seeded accounts/passwords, debug notes or test-plan steps; Ex appends the task link + signature itself.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1026,8 +1026,43 @@
     }
   },
   {
+    "name": "record_mrs",
+    "description": "Coding task: record the merge requests you opened after request_mr signed you off. The task moves to mr_created and its thread gets the links. One entry per repo you pushed.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mrs": {
+          "type": "array",
+          "description": "The merge requests you opened.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "repo": {
+                "type": "string",
+                "description": "Repo path or its last segment, e.g. \"cliffhub-2-frontend\"."
+              },
+              "url": {
+                "type": "string",
+                "description": "The merge request's link (https://<gitlab>/<group>/<repo>/-/merge_requests/<n>)."
+              }
+            },
+            "required": [
+              "repo",
+              "url"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "mrs"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "task_state",
-    "description": "Coding task: post a lifecycle note in the task thread and/or move the task state. Use state \"in_progress\" once you start changing code, \"setup_failed\" when the project cannot be built/run and you need the requester (say why in note). Milestone notes (\"Root cause: …\") go through post_message, not here.",
+    "description": "Coding task: post a lifecycle note in the task thread and/or move the task state. Use state \"workspace_ready\" once you have set up the checkouts, \"in_progress\" once you start changing code, \"setup_failed\" when a repo can't be cloned or the project can't be built/run and you need the requester (say why in note). Milestone notes (\"Root cause: …\") go through post_message, not here.",
     "inputSchema": {
       "type": "object",
       "properties": {
