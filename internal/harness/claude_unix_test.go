@@ -91,7 +91,7 @@ func TestRunClaudeNormalCompletion(t *testing.T) {
 
 	wantArgs := []string{
 		"-p", "--output-format", "stream-json", "--verbose",
-		"--mcp-config", filepath.Join(work, "mcp.json"), "--strict-mcp-config",
+		"--mcp-config", filepath.Join(work, "mcp.json"), "--strict-mcp-config", "--settings", `{"disableAllHooks":true}`,
 		"--allowedTools", wantAllowedTools,
 		"--disallowedTools", "CronCreate,CronDelete,CronList,RemoteTrigger,ScheduleWakeup",
 		"--tools", "Bash,PowerShell,Read,Grep,Glob,ToolSearch,WebFetch,WebSearch", "--disable-slash-commands",
@@ -162,7 +162,7 @@ func TestRunClaudeWarmTaskRunWithOverrides(t *testing.T) {
 	}
 	wantArgs := []string{
 		"-p", "--output-format", "stream-json", "--verbose",
-		"--mcp-config", filepath.Join(work, "mcp.json"), "--strict-mcp-config",
+		"--mcp-config", filepath.Join(work, "mcp.json"), "--strict-mcp-config", "--settings", `{"disableAllHooks":true}`,
 		"--allowedTools", wantAllowedTools,
 		"--disallowedTools", "CronCreate,CronDelete,CronList,RemoteTrigger,ScheduleWakeup",
 		// A coding task keeps the full toolset and has no turn cap.

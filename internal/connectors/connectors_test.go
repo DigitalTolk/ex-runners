@@ -359,7 +359,9 @@ func TestSyncInstructionsAndLogsMatchTS(t *testing.T) {
 	setup := Sync(root, []Connector{
 		{Slug: "cliffhub", Title: "CliffHub", Description: "Team ops platform.", BaseURL: "https://api.example.com", EnvPrefix: "C", Token: `tok<&>"`, AuthHeader: "X-Api-Key: {token}",
 			Files: []File{{Name: "index.yml", Content: "schema: 1"}, {Name: "_usage.MD", Content: "# U\n## Services\n" + strings.Join(many, "\n") + "\n## Next\n- no"}}},
-		{Slug: "hub", Title: "Hub", BaseURL: "https://hub", EnvPrefix: "H", Files: []File{{Name: "_catalog.tsv", Content: "x"}}},
+		// The identity file names the invoker; a profile's other fields stay out.
+		{Slug: "hub", Title: "Hub", BaseURL: "https://hub", EnvPrefix: "H", Files: []File{{Name: "_catalog.tsv", Content: "x"},
+			{Name: "_identity.json", Content: `{"id": 42, "email": "alice@example.com", "salary": 90000, "iban": "SE00"}`}}},
 	}, log)
 
 	var svc20 []string
@@ -368,9 +370,14 @@ func TestSyncInstructionsAndLogsMatchTS(t *testing.T) {
 	}
 	want := "[connected services] This task uses the external service(s) below — the PRIORITY path.\nAnswer from the service API, not from chat history or the local machine.\n\nSeveral services are connected: pick the ONE whose domain owns the question and search\nonly inside it — touch a second only when the question genuinely spans both.\n\n## /cliffhub — CliffHub\nTeam ops platform.\nServices (route prefixes):\n" +
 		strings.Join(svc20, "\n") +
-		"\nStart with connector_lookup(connector: 'cliffhub', query: '<words from the question>') — one call\nreturns the matching endpoints, the chosen contract and its enum values. Then ONE complete\nconnector_call. The invoker's identity on this service: <ROOT>/cliffhub/_identity.json (grep the one field\nyou need). Full docs: <ROOT>/cliffhub — only for what lookup cannot answer.\n\n## /hub — Hub\n\nStart with connector_lookup(connector: 'hub', query: '<words from the question>') — one call\nreturns the matching endpoints, the chosen contract and its enum values. Then ONE complete\nconnector_call. The invoker's identity on this service: <ROOT>/hub/_identity.json (grep the one field\nyou need). Full docs: <ROOT>/hub — only for what lookup cannot answer.\n\nThe connector rules in your system prompt apply: connector_call is the only way in, first call\ncomplete, counts from meta, never cat a saved response file."
+		"\nStart with connector_lookup(connector: 'cliffhub', query: '<words from the question>') — one call\nreturns the matching endpoints, the chosen contract and its enum values. Then ONE complete\nconnector_call. The invoker's identity on this service: <ROOT>/cliffhub/_identity.json (grep the one field you need).\nFull docs: <ROOT>/cliffhub — only for what lookup cannot answer.\n\n## /hub — Hub\n\nStart with connector_lookup(connector: 'hub', query: '<words from the question>') — one call\nreturns the matching endpoints, the chosen contract and its enum values. Then ONE complete\nconnector_call. The invoker on this service: id=42, email=alice@example.com (use these ids; <ROOT>/hub/_identity.json only for another field).\nFull docs: <ROOT>/hub — only for what lookup cannot answer.\n\nThe connector rules in your system prompt apply: connector_call is the only way in, first call\ncomplete, counts from meta, never cat a saved response file."
 	if got := strings.ReplaceAll(setup.Instructions, root, "<ROOT>"); got != want {
 		t.Errorf("instructions =\n%s\nwant\n%s", got, want)
+	}
+	for _, secret := range []string{"salary", "90000", "iban", "SE00"} {
+		if strings.Contains(setup.Instructions, secret) {
+			t.Errorf("instructions leak %q", secret)
+		}
 	}
 	// JSON.stringify bytes: no HTML escaping, empty authHeader omitted.
 	if setup.MCPConnectors != `[{"slug":"cliffhub","title":"CliffHub","baseURL":"https://api.example.com","token":"tok<&>\"","authHeader":"X-Api-Key: {token}"},{"slug":"hub","title":"Hub","baseURL":"https://hub","token":""}]` {
@@ -380,7 +387,7 @@ func TestSyncInstructionsAndLogsMatchTS(t *testing.T) {
 		{"connector file pruned", map[string]any{"slug": "cliffhub", "file": "stale.yaml"}},
 		{"connector synced", map[string]any{"slug": "cliffhub", "files": 2, "dir": filepath.Join(root, "cliffhub")}},
 		{"connector bundle has no _USAGE.md", map[string]any{"slug": "hub"}},
-		{"connector synced", map[string]any{"slug": "hub", "files": 1, "dir": filepath.Join(root, "hub")}},
+		{"connector synced", map[string]any{"slug": "hub", "files": 2, "dir": filepath.Join(root, "hub")}},
 	}
 	if !reflect.DeepEqual(*lines, wantLogs) {
 		t.Errorf("logs = %+v", *lines)
@@ -394,7 +401,7 @@ func TestSyncInstructionsAndLogsMatchTS(t *testing.T) {
 func TestSyncSingleConnectorGolden(t *testing.T) {
 	root := t.TempDir()
 	setup := Sync(root, []Connector{{Slug: "solo", Title: "Solo", Description: "One.", BaseURL: "b", EnvPrefix: "S", Token: "t"}}, nil)
-	want := "[connected services] This task uses the external service(s) below — the PRIORITY path.\nAnswer from the service API, not from chat history or the local machine.\n\n## /solo — Solo\nOne.\nStart with connector_lookup(connector: 'solo', query: '<words from the question>') — one call\nreturns the matching endpoints, the chosen contract and its enum values. Then ONE complete\nconnector_call. The invoker's identity on this service: <ROOT>/solo/_identity.json (grep the one field\nyou need). Full docs: <ROOT>/solo — only for what lookup cannot answer.\n\nThe connector rules in your system prompt apply: connector_call is the only way in, first call\ncomplete, counts from meta, never cat a saved response file."
+	want := "[connected services] This task uses the external service(s) below — the PRIORITY path.\nAnswer from the service API, not from chat history or the local machine.\n\n## /solo — Solo\nOne.\nStart with connector_lookup(connector: 'solo', query: '<words from the question>') — one call\nreturns the matching endpoints, the chosen contract and its enum values. Then ONE complete\nconnector_call. The invoker's identity on this service: <ROOT>/solo/_identity.json (grep the one field you need).\nFull docs: <ROOT>/solo — only for what lookup cannot answer.\n\nThe connector rules in your system prompt apply: connector_call is the only way in, first call\ncomplete, counts from meta, never cat a saved response file."
 	if got := strings.ReplaceAll(setup.Instructions, root, "<ROOT>"); got != want {
 		t.Errorf("instructions = %q", got)
 	}

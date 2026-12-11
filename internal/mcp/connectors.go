@@ -63,10 +63,20 @@ func attachedResult(slug, title, dir string) string {
 	lines = append(lines,
 		fmt.Sprintf("Next: connector_lookup(connector: '%s', query: '<words from the question>') — one call returns ", slug)+
 			"the matching endpoints, the chosen contract and its enum values; then ONE complete connector_call.",
-		fmt.Sprintf("Who the invoker is on this service: %s (grep the one field you need). ", filepath.Join(dir, "_identity.json"))+
-			fmt.Sprintf("Full docs: %s — only for what lookup cannot answer.", dir),
+		identityLine(dir),
+		fmt.Sprintf("Full docs: %s — only for what lookup cannot answer.", dir),
 	)
 	return strings.Join(lines, "\n")
+}
+
+// identityLine says who the invoker is on the service, from the ids the
+// identity file carries, so filters need no file read.
+func identityLine(dir string) string {
+	file := filepath.Join(dir, "_identity.json")
+	if who := connectordocs.IdentitySummary(dir); who != "" {
+		return "The invoker on this service: " + who + " (use these ids; " + file + " only for another field, grep that one)."
+	}
+	return "Who the invoker is on this service: " + file + " (grep the one field you need)."
 }
 
 func (s *Server) useConnector(args map[string]any) toolResult {

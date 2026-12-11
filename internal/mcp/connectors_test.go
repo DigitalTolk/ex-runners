@@ -375,3 +375,23 @@ func TestUseConnectorWithheldByTheServer(t *testing.T) {
 		t.Error("the connectors the server did send must still be armed")
 	}
 }
+
+// The attach note names who the invoker is from the identity file's id,
+// email and name fields only; without them it points at the file.
+func TestAttachedResultNamesTheInvoker(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "_identity.json")
+	if got := attachedResult("hub", "Hub", dir); !strings.Contains(got, "\nWho the invoker is on this service: "+file+" (grep the one field you need).\nFull docs: "+dir+" — only") {
+		t.Errorf("no identity file: %s", got)
+	}
+	_ = os.WriteFile(file, []byte(`{"employee": {"employee_id": "E-9", "salary": 90000, "iban": "SE00"}, "email": "alice@example.com"}`), 0o600)
+	got := attachedResult("hub", "Hub", dir)
+	if !strings.Contains(got, "\nThe invoker on this service: employee.employee_id=E-9, email=alice@example.com (use these ids; "+file+" only for another field, grep that one).\nFull docs: ") {
+		t.Errorf("identity line: %s", got)
+	}
+	for _, secret := range []string{"salary", "90000", "iban", "SE00", "Who the invoker"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("attach note has %q: %s", secret, got)
+		}
+	}
+}

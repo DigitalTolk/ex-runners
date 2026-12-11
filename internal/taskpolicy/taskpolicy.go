@@ -1814,6 +1814,22 @@ func (a *analyzer) deny(name string, args []word, redirs []redirect) *Decision {
 	return nil
 }
 
+// symbolicRefRead: `git symbolic-ref` that only reads one ref (-q, --short
+// and the recurse flags at most).
+func symbolicRefRead(rest []word) bool {
+	refs := 0
+	for _, w := range rest {
+		switch {
+		case w.val == "-q" || w.val == "--quiet" || w.val == "--short" || w.val == "--recurse" || w.val == "--no-recurse":
+		case isOption(w.val):
+			return false
+		default:
+			refs++
+		}
+	}
+	return refs == 1
+}
+
 // signedOffPush: after sign-off, a push may only send one task branch to
 // origin, with -u at most: no force, no other remote or refspec.
 func (a *analyzer) signedOffPush(rest []word) bool {
@@ -2156,7 +2172,14 @@ func (a *analyzer) git(args []word) *Decision {
 		}
 	case "config":
 		return gitConfig(rest)
-	case "submodule", "filter-branch", "filter-repo", "update-ref", "symbolic-ref", "worktree", "replace":
+	case "symbolic-ref":
+		// Reading one ref (`symbolic-ref --short refs/remotes/origin/HEAD`, how
+		// the agent finds the default branch) is routine; setting or deleting
+		// one asks.
+		if !symbolicRefRead(rest) {
+			return ask("git symbolic-ref rewrites git refs or config")
+		}
+	case "submodule", "filter-branch", "filter-repo", "update-ref", "worktree", "replace":
 		return ask("git " + sub + " rewrites git refs or config")
 	case "credential", "credential-store", "credential-cache", "credential-osxkeychain":
 		return ask("git " + sub + " reads stored credentials")

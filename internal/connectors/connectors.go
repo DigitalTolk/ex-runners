@@ -169,8 +169,8 @@ func preamble(conns []Connector, dirs []string) string {
 		lines = append(lines,
 			"Start with connector_lookup(connector: '"+c.Slug+"', query: '<words from the question>') — one call",
 			"returns the matching endpoints, the chosen contract and its enum values. Then ONE complete",
-			"connector_call. The invoker's identity on this service: "+dir+"/_identity.json (grep the one field",
-			"you need). Full docs: "+dir+" — only for what lookup cannot answer.",
+			"connector_call. "+identityHint(dir),
+			"Full docs: "+dir+" — only for what lookup cannot answer.",
 			"",
 		)
 	}
@@ -299,4 +299,13 @@ func SyncChecked(rootDir string, conns []Connector, log protocol.Logger) (Setup,
 		MCPConnectors: strings.TrimSuffix(buf.String(), "\n"),
 		Instructions:  preamble(synced, dirs),
 	}, nil
+}
+
+// identityHint says who the invoker is on the service, from the ids its
+// identity file carries, so filters need no file read.
+func identityHint(dir string) string {
+	if who := connectordocs.IdentitySummary(dir); who != "" {
+		return "The invoker on this service: " + who + " (use these ids; " + dir + "/_identity.json only for another field)."
+	}
+	return "The invoker's identity on this service: " + dir + "/_identity.json (grep the one field you need)."
 }

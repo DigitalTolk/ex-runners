@@ -805,6 +805,10 @@ func TestReviewBypassesNowAsk(t *testing.T) {
 		{"git filter-branch --tree-filter x HEAD", `rewrites git`},
 		{"git update-ref refs/heads/main HEAD", `rewrites git`},
 		{"git symbolic-ref HEAD refs/heads/x", `rewrites git`},
+		{"git symbolic-ref --delete refs/remotes/origin/HEAD", `rewrites git`},
+		{"git symbolic-ref -d refs/remotes/origin/HEAD", `rewrites git`},
+		{"git symbolic-ref -m why HEAD refs/heads/x", `rewrites git`},
+		{"git symbolic-ref", `rewrites git`},
 		{"git worktree add ../x", `rewrites git`},
 		{"git credential fill", `credential`},
 		{"git rebase --exec 'make' main", `runs commands`},
@@ -1165,6 +1169,25 @@ func TestDisplayAndBraces(t *testing.T) {
 // Before the requester signs off (request_mr), every push and every glab
 // command asks; after it, only a plain push of a task branch to origin and
 // glab's merge request commands on the checkout's own repo run without a card.
+// Reading one symbolic ref is how the agent finds a repo's default branch
+// now that it sets up its own checkouts: no card for that.
+func TestSymbolicRefReadIsRoutine(t *testing.T) {
+	ctx, _ := testCtx(t)
+	for _, cmd := range []string{
+		"git symbolic-ref --short refs/remotes/origin/HEAD",
+		"git symbolic-ref -q HEAD",
+		"git symbolic-ref --quiet --short HEAD",
+		"git symbolic-ref --no-recurse HEAD",
+		"git symbolic-ref --recurse HEAD",
+		"git -C sub symbolic-ref --short refs/remotes/origin/HEAD",
+		"git rev-parse --abbrev-ref HEAD; git symbolic-ref --short refs/remotes/origin/HEAD",
+	} {
+		if d := BashAllowed(cmd, ctx); !d.Allow {
+			t.Errorf("BashAllowed(%q) = %+v, want allow", cmd, d)
+		}
+	}
+}
+
 func TestSignedOffPushAndMergeRequests(t *testing.T) {
 	before, _ := testCtx(t)
 	for _, c := range []struct{ cmd, reason string }{
